@@ -102,8 +102,49 @@ function asrCues(events: Json3Event[]): Cue[] {
   return cues;
 }
 
+/** `HH:MM:SS.mmm` or `MM:SS.mmm`, the two shapes a WebVTT timestamp is written in. */
+const VTT_TIME = /(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})/;
+
+function vttTime(text: string): number | undefined {
+  const found = VTT_TIME.exec(text);
+  if (!found) return undefined;
+  const [, hours, minutes, seconds, fraction] = found;
+  return ((Number(hours ?? 0) * 60 + Number(minutes)) * 60 + Number(seconds)) * 1000 + Number(fraction!.padEnd(3, '0'));
+}
+
+/**
+ * A WebVTT file, which is what players outside YouTube ship.
+ *
+ * The cue times are used exactly as written. An HLS file also carries an `X-TIMESTAMP-MAP` header,
+ * an offset into the stream's own decoder clock -- not something to subtract from the video's
+ * currentTime. Bloomberg's player subtracts it anyway and draws every line about ten seconds early
+ * (900000 / 90000 = 10s), which is the whole reason this parser exists: reading the file ourselves
+ * and leaving its times alone is what puts the subtitles back on the audio. The header block has no
+ * `-->` in it, so it is skipped with the NOTE, STYLE and REGION blocks.
+ */
+function vttCues(body: string): Cue[] {
+  const cues: Cue[] = [];
+  for (const block of body.replace(/\r\n?/g, '\n').split(/\n{2,}/)) {
+    const lines = block.split('\n');
+    // The line with the arrow; a cue may carry an identifier line above it, and settings
+    // (`align:start position:10%`) after the end time, which reading only the first timestamp
+    // on each side steps over.
+    const at = lines.findIndex((line) => line.includes('-->'));
+    if (at < 0) continue;
+    const [from, to] = lines[at]!.split('-->');
+    const start = vttTime(from ?? '');
+    const end = vttTime(to ?? '');
+    if (start === undefined || end === undefined || end <= start) continue;
+    // Payloads carry voice and styling tags (`<v Speaker>`, `<c.yellow>`); only the words are shown.
+    const text = clean(lines.slice(at + 1).join(' ').replace(/<[^>]*>/g, ''));
+    if (text) cues.push({ start, end, text });
+  }
+  return cues;
+}
+
 /** Cues of one caption file, or none when the body is not one we understand. */
 export function parseTimedText(body: string, kind: string): Cue[] {
+  if (kind === 'vtt' || /^﻿?WEBVTT/.test(body)) return vttCues(body);
   let events: unknown;
   try {
     events = (JSON.parse(body) as { events?: unknown }).events;

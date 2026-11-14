@@ -276,6 +276,9 @@ export class SubtitleTranslator {
     view?.addEventListener('scroll', this.follow, { passive: true, capture: true });
     view?.addEventListener('resize', this.follow, { passive: true });
     this.doc.addEventListener('fullscreenchange', this.follow);
+    // Safari and players still on the prefixed API fire only this one; without it the overlay keeps
+    // the size and position it had in the window after the picture has gone full-screen.
+    this.doc.addEventListener('webkitfullscreenchange', this.follow);
     // Players are mounted late and swapped between clips, so one look at start is not enough.
     this.scan = new MutationObserver(() => this.look());
     this.scan.observe(this.doc.documentElement, { childList: true, subtree: true });
@@ -357,6 +360,7 @@ export class SubtitleTranslator {
     view?.removeEventListener('scroll', this.follow, { capture: true });
     view?.removeEventListener('resize', this.follow);
     this.doc.removeEventListener('fullscreenchange', this.follow);
+    this.doc.removeEventListener('webkitfullscreenchange', this.follow);
     for (const [video, attachment] of this.attached) {
       clearTimeout(attachment.settleTimer);
       video.removeEventListener('timeupdate', this.follow);
@@ -552,6 +556,14 @@ export class SubtitleTranslator {
       const text = current.feed.active().join(' ');
       if (!text || text === current.settled) return;
       current.settled = text;
+      // Put this sentence's original up at once -- it is the one being spoken now. Waiting for the
+      // translation to come back before replacing anything is what left a sentence from much
+      // earlier sitting on screen whenever a request was slow or failed: the pair on display then
+      // had nothing to do with the audio. The caption has already held still for the settle delay
+      // here, so this does not bring back the per-word flicker that the holding was there to stop.
+      current.shownSource = text;
+      current.shown = this.translations.get(text);
+      this.draw(video);
       void this.request([text]).then(() => {
         const after = this.attached.get(video);
         // A later sentence may have settled while this one was in flight; the newest one wins.
@@ -628,6 +640,24 @@ export class SubtitleTranslator {
     overlay.style.width = `${rect.width}px`;
     // Sits just above the player's own control bar, until the viewer drags it elsewhere.
     overlay.style.top = `${rect.top - (hostRect?.top ?? 0) + rect.height * 0.74 + this.offset.y}px`;
+    // Caption size follows the picture, and the picture is bigger than the <video> box on players
+    // that fullscreen a container and leave that box alone -- which is what kept the text tiny
+    // full-screen. So fullscreen is read three ways: the standard property, the webkit one, and
+    // failing both, the geometry. Written as px variables the rules read, because a container-query
+    // size would be starved by the same unreliable box.
+    const doc = this.doc as Document & { webkitFullscreenElement?: Element | null };
+    const viewW = doc.documentElement?.clientWidth ?? 0;
+    const viewH = doc.documentElement?.clientHeight ?? 0;
+    const fullscreen = doc.fullscreenElement != null
+      || doc.webkitFullscreenElement != null
+      || (viewW > 0 && viewH > 0 && rect.width >= viewW * 0.9 && rect.height >= viewH * 0.8);
+    const basis = fullscreen ? Math.max(rect.width, viewW) : rect.width;
+    // The ceilings, not the ratio, are what hold fullscreen back. 3% reads well on a windowed
+    // player, but the same 3% of a 2000px screen is a wall of text: going fullscreen enlarges the
+    // picture, not the viewer's distance from it, so the caption only needs to grow a little. The
+    // caps sit just above a wide windowed player, which leaves those sizes untouched.
+    overlay.style.setProperty('--yilin-cap', `${Math.max(18, Math.min(basis * 0.03, 36))}px`);
+    overlay.style.setProperty('--yilin-cap-src', `${Math.max(15, Math.min(basis * 0.024, 29))}px`);
   }
 
   private ensureStyle(): void {
@@ -642,6 +672,11 @@ export class SubtitleTranslator {
   padding: 0 2%;
   box-sizing: border-box;
   text-align: center;
+  /* The overlay's width is set to the video's own width (see place()), so making it a query
+     container lets the caption font scale with the PICTURE, not the viewport. A vw-based size was
+     nearly constant between windowed and fullscreen on a maximised browser, so the text looked too
+     big over a small embed and too small at fullscreen; cqw tracks the video box in both states. */
+  container-type: inline-size;
   /* The box itself takes the press, so dragging it never reaches the player underneath. */
   cursor: move;
   touch-action: none;
@@ -655,13 +690,17 @@ export class SubtitleTranslator {
   padding: 2px 10px;
   border-radius: 4px;
   font-family: system-ui, sans-serif;
-  font-size: clamp(14px, 2.2vw, 26px);
+  /* place() computes the exact px from the picture size (screen width in fullscreen, the video box
+     when windowed) and sets these variables on the overlay; the cqw fallback only applies before the
+     first place(). A player whose <video> box measures small — Bloomberg's reads 300px even at
+     fullscreen — would otherwise starve a container-query size, so the JS value is authoritative. */
+  font-size: var(--yilin-cap, clamp(18px, 3cqw, 60px));
   line-height: 1.35;
   text-align: center;
 }
 .yilin-subtitle-source {
   color: #fff;
-  font-size: clamp(12px, 1.8vw, 21px);
+  font-size: var(--yilin-cap-src, clamp(15px, 2.4cqw, 48px));
 }
 /* Players we draw for ourselves keep their own captions hidden, or the original shows twice. */
 [${CAPTIONS_OFF_ATTR}] { visibility: hidden !important; }

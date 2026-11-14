@@ -56,4 +56,64 @@ describe('parseTimedText', () => {
     expect(parseTimedText('{"events": 3}', '')).toEqual([]);
     expect(parseTimedText(file([{ segs: [{ utf8: 'no time' }] }, null]), '')).toEqual([]);
   });
+
+  describe('WebVTT, the format every player outside YouTube ships', () => {
+    it('reads cues, by the kind and by the body alone', () => {
+      const body = [
+        'WEBVTT',
+        '',
+        '1',
+        '00:00:04.000 --> 00:00:08.000',
+        'The NVIDIA board has announced',
+        'that Jensen Huang is out as CEO.',
+        '',
+        '2',
+        '00:00:08.000 --> 00:00:11.500',
+        'That was kickstarted just days earlier.',
+      ].join('\n');
+      const expected = [
+        { start: 4000, end: 8000, text: 'The NVIDIA board has announced that Jensen Huang is out as CEO.' },
+        { start: 8000, end: 11500, text: 'That was kickstarted just days earlier.' },
+      ];
+      expect(parseTimedText(body, 'vtt')).toEqual(expected);
+      // The hook cannot always say what it caught, so the body is recognised on its own.
+      expect(parseTimedText(body, '')).toEqual(expected);
+    });
+
+    it('leaves the times alone when the file carries an HLS X-TIMESTAMP-MAP', () => {
+      // The player that drew these ten seconds early (900000 / 90000) subtracted this offset from
+      // the video's clock; it belongs to the stream's decoder, so the cue times stand as written.
+      const cues = parseTimedText(
+        ['WEBVTT', 'X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:900000', '', '00:00:39.000 --> 00:00:42.000', 'all the elements of a movie script.'].join('\n'),
+        'vtt',
+      );
+      expect(cues).toEqual([{ start: 39000, end: 42000, text: 'all the elements of a movie script.' }]);
+    });
+
+    it('steps over cue settings, note blocks, styling tags and the byte order mark', () => {
+      const cues = parseTimedText(
+        [
+          '﻿WEBVTT',
+          '',
+          'NOTE this block has no arrow and is not a cue',
+          '',
+          '00:00:01.000 --> 00:00:02.000 align:start position:10%',
+          '<v Reporter><c.yellow>Hello</c> there',
+          '',
+          'STYLE',
+          '::cue { color: peachpuff }',
+        ].join('\r\n'),
+        'vtt',
+      );
+      expect(cues).toEqual([{ start: 1000, end: 2000, text: 'Hello there' }]);
+    });
+
+    it('reads the shorter MM:SS.mmm stamp and drops cues that are empty or end before they start', () => {
+      const cues = parseTimedText(
+        ['WEBVTT', '', '02:03.500 --> 02:05.000', 'short form', '', '00:00:09.000 --> 00:00:09.000', 'zero length', '', '00:00:20.000 --> 00:00:21.000', '  '].join('\n'),
+        'vtt',
+      );
+      expect(cues).toEqual([{ start: 123500, end: 125000, text: 'short form' }]);
+    });
+  });
 });

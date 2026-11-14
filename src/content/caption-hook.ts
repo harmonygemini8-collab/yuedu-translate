@@ -12,17 +12,25 @@
   const report = (url: string, body: string) => {
     try {
       const target = new URL(url, location.href);
-      if (target.pathname !== '/api/timedtext') return;
-      const param = (name: string) => target.searchParams.get(name) ?? '';
-      window.postMessage(
-        { source: 'yilin-captions', kind: param('kind'), lang: param('lang'), tlang: param('tlang'), videoId: param('v'), body },
-        location.origin,
-      );
+      if (target.pathname === '/api/timedtext') {
+        const param = (name: string) => target.searchParams.get(name) ?? '';
+        window.postMessage(
+          { source: 'yilin-captions', kind: param('kind'), lang: param('lang'), tlang: param('tlang'), videoId: param('v'), body },
+          location.origin,
+        );
+        return;
+      }
+      // A WebVTT file: how players outside YouTube ship their captions (HLS streams name it
+      // .webvtt, progressive players .vtt). The body is checked rather than trusted from the
+      // address, so a .vtt URL answering with something else is not reported as captions.
+      if (/^﻿?WEBVTT/.test(body)) {
+        window.postMessage({ source: 'yilin-captions', kind: 'vtt', lang: '', tlang: '', videoId: '', body }, location.origin);
+      }
     } catch {
       // A malformed address is not ours to report.
     }
   };
-  const wanted = (url: string) => url.includes('/api/timedtext');
+  const wanted = (url: string) => url.includes('/api/timedtext') || /\.(?:web)?vtt(?:[?#]|$)/i.test(url);
 
   const originalFetch = window.fetch;
   window.fetch = function (this: unknown, ...args: Parameters<typeof fetch>) {
