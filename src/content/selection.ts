@@ -12,7 +12,7 @@
 import { RTL_LANGUAGES, createTranslator, resolveUiLang, type MessageKey, type Translator } from '../shared/i18n';
 import { MAX_LOOKUP_CHARS, MAX_LOOKUP_CONTEXT_CHARS, type LookupEntry } from '../shared/messages';
 import type { Settings, TargetLang } from '../shared/settings';
-import { UI_HOST_ATTR } from './extractor';
+import { UI_HOST_ATTR, collectShadowRoots } from './extractor';
 
 const HOST_ID = 'yilin-selection';
 const EDITABLE = 'input, textarea, [contenteditable=""], [contenteditable="true"]';
@@ -307,9 +307,30 @@ export function createSelectionLookup(doc: Document, deps: SelectionDeps) {
     layer.replaceChildren(bubble);
   }
 
+  /**
+   * `document.getSelection()` reports nothing usable when the selected text actually lives inside
+   * a shadow root -- Chrome does not retarget it the way it retargets most other things across that
+   * boundary, it just comes back empty or collapsed. A site built out of shadow roots (MSN's whole
+   * feed is 159 of them) therefore never triggered the lookup bubble at all: every selection looked
+   * empty from `doc`'s point of view. Each open shadow root has its own `getSelection()` (Chrome and
+   * Chromium-based browsers only, hence the cast -- it is not in the DOM types or the standard, but
+   * every browser this extension targets implements it); checked only once the document's own
+   * selection comes up empty, since that is the common case on every other site.
+   */
+  function activeSelection(): Selection | null {
+    const own = doc.getSelection();
+    if (own && !own.isCollapsed && own.toString().trim()) return own;
+    for (const root of collectShadowRoots(doc.body)) {
+      const getSelection = (root as unknown as { getSelection?: () => Selection | null }).getSelection;
+      const sel = getSelection?.call(root);
+      if (sel && !sel.isCollapsed && sel.toString().trim()) return sel;
+    }
+    return own;
+  }
+
   function onSelection() {
     if (!settings.selectionLookup) return hide();
-    const selection = doc.getSelection();
+    const selection = activeSelection();
     const text = selection?.toString().trim() ?? '';
     if (!selection || selection.isCollapsed || !text || text.length > MAX_LOOKUP_CHARS) return hide();
     const range = selection.getRangeAt(0);

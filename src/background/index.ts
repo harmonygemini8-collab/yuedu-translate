@@ -1,5 +1,6 @@
 import {
   isEngine,
+  isLookupPhrase,
   isRestrictedUrl,
   isSingleWord,
   isValidLookup,
@@ -70,22 +71,23 @@ async function translate({ segments, targetLang }: TranslateBatchRequest): Promi
 }
 
 /**
- * Selection lookup (doc/03 FR-15). A single word goes to the model for a dictionary entry —
- * phonetics, senses, and what it means in this sentence — which is VIP-only. Everything else,
- * and every free account, gets the plain translation from the engine the user already chose,
- * so the bubble always has something to show.
+ * Selection lookup (doc/03 FR-15). A single word or a short phrase goes to the model for a
+ * dictionary entry — phonetics, senses, and what it means in this sentence — which is VIP-only.
+ * Everything else, and every free account, gets the plain translation from the engine the user
+ * already chose, so the bubble always has something to show.
  */
 async function lookup({ text, context, targetLang }: LookupRequest): Promise<LookupEntry> {
   const trimmed = text.trim();
   const settings = await loadSettings();
-  if (isSingleWord(trimmed) && effectiveEngine(settings.engine) === 'custom') {
+  const isWordOrPhrase = isSingleWord(trimmed) || isLookupPhrase(trimmed);
+  if (isWordOrPhrase && effectiveEngine(settings.engine) === 'custom') {
     // The reader's own service gives the whole dictionary entry, with no plan needed; our server is not asked.
     try {
       return await lookupWithCustom(trimmed, context, targetLang, { baseUrl: settings.customBaseUrl, model: settings.customModel, key: await loadCustomKey() });
     } catch {
       // The plain translation below, from the same service.
     }
-  } else if (isSingleWord(trimmed)) {
+  } else if (isWordOrPhrase) {
     try {
       // The engine the reader picked rides along so the server looks words up with that VIP engine
       // when it can, and cascades from there (doc/15 §4.6); a free engine is ignored server-side.

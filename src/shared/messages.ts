@@ -139,6 +139,23 @@ export function isSingleWord(text: string): boolean {
   return !/[　-〿]/u.test(bare);
 }
 
+/** How many space-separated words a selection may still hold and count as a short phrase. */
+const MAX_LOOKUP_PHRASE_WORDS = 6;
+
+/**
+ * A selection beyond a single word is still a dictionary-entry case, not a passage, when it is a
+ * short run of a handful of words with no sentence-ending punctuation -- "give way", "run gives
+ * way" -- rather than a clause or sentence. CJK has no spaces to split on, so this only ever
+ * widens the space-separated case; a spaceless CJK string is already covered by `isSingleWord`.
+ */
+export function isLookupPhrase(text: string): boolean {
+  const phrase = text.trim();
+  if (!phrase || phrase.length > 32) return false;
+  if (/[.!?。！？；;\n]/u.test(phrase)) return false;
+  const words = phrase.split(/\s+/u).filter(Boolean);
+  return words.length > 1 && words.length <= MAX_LOOKUP_PHRASE_WORDS;
+}
+
 export interface LookupRequest {
   type: 'LOOKUP';
   targetLang: TargetLang;

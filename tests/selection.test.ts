@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSelectionLookup } from '../src/content/selection';
 import { DEFAULT_SETTINGS, type Settings } from '../src/shared/settings';
 import { CATALOGS, type MessageKey } from '../src/shared/i18n';
-import { MAX_LOOKUP_CONTEXT_CHARS, isSingleWord, isValidLookup, type LookupEntry } from '../src/shared/messages';
+import { MAX_LOOKUP_CONTEXT_CHARS, isLookupPhrase, isSingleWord, isValidLookup, type LookupEntry } from '../src/shared/messages';
 import { lookupViaPlatform } from '../src/background/platform-provider';
 
 const zh = (key: MessageKey) => CATALOGS['zh-CN'][key];
@@ -90,6 +90,17 @@ describe('what counts as a word', () => {
     expect(isSingleWord('a'.repeat(40))).toBe(false);
   });
 
+  it('also treats a handful of words with no sentence punctuation as a phrase, not a passage', () => {
+    // "Run Gives Way" on MSN: a multi-word selection used to always fall through to a plain
+    // translation, so even a VIP account never got the dictionary entry for anything but one word.
+    expect(isLookupPhrase('Run Gives Way')).toBe(true);
+    expect(isLookupPhrase('table the motion')).toBe(true);
+    expect(isLookupPhrase('table')).toBe(false); // one word: isSingleWord's case, not this one.
+    expect(isLookupPhrase('one two three four five six seven')).toBe(false); // too many words for a dictionary entry.
+    expect(isLookupPhrase('This failed. Try again.')).toBe(false); // sentences, not a phrase.
+    expect(isLookupPhrase('a'.repeat(40))).toBe(false);
+  });
+
   it('rejects malformed lookup requests', () => {
     const valid = { type: 'LOOKUP', targetLang: 'zh-CN', text: 'table', context: '' };
     expect(isValidLookup(valid)).toBe(true);
@@ -105,6 +116,35 @@ describe('selection lookup', () => {
   beforeEach(() => {
     document.body.replaceChildren();
     document.querySelectorAll('#yilin-selection').forEach((n) => n.remove());
+  });
+
+  it('finds a selection inside an open shadow root, which document.getSelection() cannot see', () => {
+    // MSN's whole feed lives inside shadow roots (159 of them on one load). document.getSelection()
+    // reports nothing usable for text selected inside one -- Chrome does not retarget it across
+    // that boundary the way it retargets most other things, it just comes back empty or collapsed
+    // -- so the lookup bubble never appeared there at all, however the reader selected text.
+    const { api, q } = mount();
+    // mount() replaces document.body's own content, so the shadow host goes in after.
+    const host = document.createElement('div');
+    document.body.append(host);
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = '<p id="sp">The committee will table the motion tomorrow.</p>';
+    const node = sr.getElementById('sp')!.firstChild!;
+    const range = document.createRange();
+    range.setStart(node, 19);
+    range.setEnd(node, 24);
+    const fakeSelection = {
+      isCollapsed: false,
+      toString: () => 'table',
+      getRangeAt: () => range,
+    } as unknown as Selection;
+    // Chrome and Chromium-based browsers give every open shadow root its own getSelection(); it is
+    // not in the DOM types or the standard, and jsdom does not implement it, hence the stub.
+    (sr as unknown as { getSelection: () => Selection }).getSelection = () => fakeSelection;
+    window.getSelection()!.removeAllRanges(); // document's own selection stays empty throughout.
+
+    api._internals.onSelection();
+    expect(q('.pin')).not.toBeNull();
   });
 
   it('offers a button rather than translating as soon as text is selected', () => {

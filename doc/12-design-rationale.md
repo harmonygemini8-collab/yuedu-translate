@@ -721,3 +721,40 @@ arXiv 的 HTML 论文里，引用是 `<cite><a>…</a></cite>`，图号是 `<a><
 - **每条只检一次**。挪完之后如果还是看不见，那是页面自己的事，再往外挪只会让译文离原文越来越远。一次为限，也顺带杜绝了和页面布局来回打架的死循环。
 - **一帧一批**。测量会触发布局，所以一帧里先把整批读完再统一改，而不是每段读一次、改一次。
 - **代价与边界**（如实记下）：首先，译文被挪出原段落后，就不再受"仅译文"模式那条 `[data-yilin-host]` 后代选择器的约束——它不在原元素里了，不会被折叠，这一点是对的，但样式继承来源也变成了新的父元素。其次，本轮**没能复现**用户截图里页脚塌成竖排单字那个现象（MSN 在预览窗里不渲染，疑似反爬/地区限制），那更像是 MSN 自己的响应式布局对加宽后的一行做出的反应；撤回紧凑译文那条规则可能缓解，但没有证据，不写成结论。
+
+## 28. MSN 的 Shadow DOM 后续：黑盒自定义元素、脱离文档流、"显示原文"失效、查词消失（2026-11-29，`src/content/renderer.ts`、`src/content/controller.ts`、`src/content/extractor.ts`、`src/content/selection.ts`）
+
+§27 定下"插入后量一次"的自检思路后，同一个 MSN 页面又暴露出四个更深的问题——根因都是 MSN 几乎整站用 Shadow DOM（159 个开放 shadow root）搭建，而不少浏览器 API 默认不跨 Shadow 边界工作。这里补记当时只写进提交信息、没补进本文档的部分。
+
+- **黑盒自定义元素不能塞进第二个子节点**。`textHost()` 原先会沿着"只有一个带文字的子元素"往内走，直到找到真正装文字的节点；MSN 把文字包在 `<fluent-button>` 这类自定义元素（标签名带连字符）里，`textHost` 照样往里走，把译文当成它的第二个 light-DOM 子节点插了进去——但自定义元素自己的 Shadow DOM 渲染逻辑并不知道这个新子节点的存在，渲染状态因此被破坏，且不可预测（有时要整页刷新才能恢复）。修法很直接：`textHost` 一旦遇到标签名含 `-` 的元素就停在它的外层，不再往里走。
+- **`position: fixed/absolute/sticky` 的原文插不了同位置的译文**。前一条修完后，"Skip to content"这类文字仍然译文、原文各自在屏幕不同位置——诊断发现 `fluent-button` 是 `position: fixed`，而我们插入的译文 span 是 `position: static`：`append()` 是文档流操作，脱离文档流的元素旁边插一个走文档流的兄弟节点，两者的渲染坐标可以完全不相关。这种情况没有通用修法，能做的只是**整体跳过**：`renderTranslation` 一开始就检查元素自身和直接子元素的 computed `position`，命中 `fixed`/`absolute`/`sticky` 就打上 `data-yilin-skip` 直接返回，不尝试翻译。
+- **`MutationObserver` 从不监视 shadow root**。`document.body.observe(...)` 天然看不到任何 shadow root 内部的变动，MSN 的虚拟滚动会复用卡片 DOM 节点（而不是新建），旧译文因此残留在被回收的卡片上。`controller.ts` 新增 `watchShadowRoots()`，对每个新出现的 shadow root 单独 `observe`，与 `document.body` 共用同一份 `MUTATION_OPTIONS`。**节流必须是"推迟"而不是"丢弃"**：这个走查每秒最多跑一次，但节流窗口内新出现的 shadow root 如果被直接丢弃，就永远不会再被看到——因为"看到新 shadow root"本身就是这次走查唯一的触发点，没有未来的 mutation 事件能把它捞回来。所以节流命中时用 `setTimeout` 重新排一次，而不是什么都不做。
+- **撤回状态要记住，否则悬浮按钮在"翻译中/已完成"间打转**。§27 的"控件撤回译文"和 controller 的"把丢失的节点补回来"两套逻辑如果互不知情，会无限互相拉扯：审计撤回→ controller 发现节点丢了又补上 → 审计又撤回……每一轮都触发状态变化，悬浮按钮因此在两个状态间闪烁。修法是撤回时打上 `data-yilin-skip` 并记入 `placed`/`hostOf` 这两个 WeakMap，controller 的补节点逻辑尊重这个标记，不去无视它重新插入；`removeTranslation` 清除该标记，确保重新开启翻译时从干净状态开始。
+- **"显示原文"在 MSN 上什么都不做**。`removeAllTranslations` 原来只在 `doc` 上 `querySelectorAll`——从不查 shadow root，译文自然一个都删不掉，用户点"显示原文"没有任何反应。改为先 `collectShadowRoots(doc.body)` 收集全部 shadow root，和 `doc` 一起逐个清理 `YILIN_ATTR`/`HOST_ATTR`/`SKIP_ATTR`/`LINE_ATTR`/注入的 `<style>`。
+- **查词气泡在 MSN 上完全不出现**。`document.getSelection()` 在 Chrome 里不会报告一个完全发生在开放 shadow root 内部的选区——这是 Chrome/Chromium 的已知怪癖：标准没有定义跨 Shadow 边界的选区该怎么表现，Chrome 的做法是每个开放 shadow root 自带一份**非标准**的 `getSelection()`，真正的选区信息在那里，而不在 `document` 上。`selection.ts` 新增 `activeSelection()`：先试 `doc.getSelection()`，拿不到非折叠的选区就逐个遍历 `collectShadowRoots(doc.body)`，调用每个 shadow root 自己的 `getSelection()`。`onSelection()` 改为调用它而不是直接调用 `doc.getSelection()`。
+
+以上每一条在落地时都按本项目的约定先写"反证"：注释掉对应的一行改动、单独重跑那条测试、确认变红，再恢复——都已经是 `tests/translation-visibility.test.ts`、`tests/controller.test.ts`、`tests/selection.test.ts` 里逐条独立的用例，不是本次才补的事后文档。
+
+## 29. 划词查词的 VIP 词典解释扩大到短语（2026-11-29，`src/shared/messages.ts`、`src/background/index.ts`、`src/background/custom-engine.ts`）
+
+用户截图对比："Run"单词选中后 VIP 账号能看到完整词条（音标/词性/语境含义），但"Run Gives Way"这种短语选中后只给引擎直译加一行"登录 VIP 后可查看……"——哪怕账号本身已经是 VIP。见 [ADR-44](./10-risks-and-decisions.md)。
+
+- **不是账号判断错了，是短语从没走到判断那一步**。`src/background/index.ts` 的 `lookup()` 只在 `isSingleWord(trimmed)` 为真时才尝试 `lookupViaPlatform`/`lookupWithCustom`；"Run Gives Way" 这种三词短语直接落到最后的纯引擎翻译分支，VIP 与免费账号在这条路径上完全没有区别。服务器侧 `LOOKUP_PROMPT`（`server/providers/openai.ts`）本来写的就是"explain one selected **word or phrase**"，没有字数限制——卡点完全在客户端这一道闸。
+- **`isLookupPhrase` 与 `isSingleWord` 并列，不是替换它**。新函数只扩大"按空格分词的短语"这一种情形：1–6 个词、不含句末标点（`. ! ? 。！？ ；` 等）。CJK 没有空格可分词，一个不含标点的 CJK 字符串本来就已经满足 `isSingleWord`（旧行为不变，不需要新函数插手）。超过 6 个词或含句末标点，视为段落交给纯翻译，不占用 VIP 词典调用。
+- **`src/background/custom-engine.ts` 的提示词同步改了一个措辞**（"one selected word" → "one selected word or short phrase"），否则"自带模型"路径（免 VIP、用读者自己的 API key）的词条质量会和平台路径不一致。
+
+## 30. 四个模型供应商共用的 `translations` 解析，对畸形条目不再直接崩（2026-11-29，`server/providers/openai.ts`、`qwen-premium.ts`、`deepseek.ts`、`siliconflow.ts`）
+
+后台请求日志出现"Qwen3.8 Flash（VIP，DashScope）"连续几条 `失败 · TypeError`，且失败的请求仍按估算收了费。追查到 `openai.ts`、`qwen-premium.ts`、`deepseek.ts`、`siliconflow.ts` 四处各自复制了一段一模一样的解析循环：
+
+```ts
+for (const item of parsed.translations ?? []) {
+  if (typeof item.id === 'string' && typeof item.text === 'string' && wanted.has(item.id)) translations.set(item.id, item.text);
+}
+```
+
+这四个供应商里只有 `openai.ts` 用的是 Responses API 的**严格** `json_schema`（`strict: true`），其余三个（DashScope、DeepSeek、SiliconFlow 的 `/chat/completions`）只支持宽松的 `response_format: {type: "json_object"}`——实际形状靠提示词描述、不靠模型强制校验，模型偶尔会在数组里混进一个 `null`、一个字符串、或者干脆不把 `translations` 写成数组。`item.id`（`item` 为 `null`）直接抛出 `TypeError: Cannot read properties of null (reading 'id')`，和日志里看到的报错完全对得上。
+
+- **`billed()` 本来就没法区分"畸形回复"和"真的超时/挂了"**：`server/app.ts` 的 `catch` 分支注释写得很清楚——除了供应商明确返回的 HTTP 错误状态码，其余失败一律按估算收费（`settleUser(charged)`），因为无法判断钱是不是已经花出去了。这个行为本身不是 bug，不用改；需要改的是不该让"模型答案有一条坏数据"升级成一次"失败"。
+- **修法：抽出共用的 `parseTranslations`**（`server/providers/openai.ts`），`translations` 不是数组就直接返回空 Map，数组里每一项先判断是不是非 null 的对象，再取 `id`/`text`——其余三个供应商文件原地的循环全部替换成调用它。四个供应商现在共享同一套防御逻辑，不再各自维护一份容易漏改的复制代码。
+- **反证流程**：先写了一条新用例，让 `reply([null, { id: 'a', text: 'A' }, 'oops', { text: 'no id' }])` 喂给 `createQwenPremiumProvider`，断言正常返回 `{a: 'A'}`；临时把 `qwen-premium.ts` 改回旧的内联循环重跑这一条，确认报出一模一样的 `TypeError: Cannot read properties of null (reading 'id')`，再恢复成 `parseTranslations`。

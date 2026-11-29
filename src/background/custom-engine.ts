@@ -155,7 +155,7 @@ export async function translateWithCustom(
 }
 
 const LOOKUP_SYSTEM = [
-  'You explain one selected word for a reader of a web page.',
+  'You explain one selected word or short phrase for a reader of a web page.',
   'Answer entirely in the target language, except for the word itself and its phonetic spelling.',
   'Reply with only a JSON object with the keys: translation (string), phonetic (string: IPA without slashes for alphabetic languages,',
   'pinyin with tone marks for Chinese, romaji for Japanese; empty when there is no useful one),',
