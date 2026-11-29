@@ -1,6 +1,6 @@
 import { RTL_LANGUAGES } from '../shared/i18n';
 import type { DisplayMode, Settings } from '../shared/settings';
-import { LINE_ATTR, MATH_TOKEN, SEGMENT_ATTR, YILIN_ATTR, insertionPoint } from './extractor';
+import { LINE_ATTR, MATH_TOKEN, SEGMENT_ATTR, YILIN_ATTR, collectShadowRoots, insertionPoint } from './extractor';
 
 export const RETRY_ATTR = 'data-yilin-retry';
 /** Marks a paragraph whose translation is on screen; "translation only" collapses the original text of these. */
@@ -416,20 +416,21 @@ export function removeTranslation(el: Element): void {
 }
 
 export function removeAllTranslations(doc: Document): void {
-  // Collect shadow roots that hold our nodes before removing them.
-  const shadowRootsWithStyle = new Set<ShadowRoot>();
-  doc.querySelectorAll(`[${YILIN_ATTR}]`).forEach((n) => {
-    const sr = n.getRootNode();
-    if (sr !== doc) shadowRootsWithStyle.add(sr as ShadowRoot);
-    n.remove();
-  });
-  doc.querySelectorAll(`[${HOST_ATTR}]`).forEach((n) => n.removeAttribute(HOST_ATTR));
-  doc.querySelectorAll(`[${SKIP_ATTR}]`).forEach((n) => n.removeAttribute(SKIP_ATTR));
+  // A site like MSN keeps its whole feed inside shadow roots (159 of them on one load), and every
+  // query below was scoped to `doc` alone -- `querySelectorAll` never crosses a shadow boundary, so
+  // "显示原文" found nothing to undo in any of them. The translations stayed forever; only a page
+  // with no shadow DOM at all (nothing to miss) ever actually got restored. Each root is walked the
+  // same way the extractor itself does (`collectShadowRoots`), not just `doc`.
+  const roots: (Document | ShadowRoot)[] = [doc, ...collectShadowRoots(doc.body)];
+  for (const root of roots) {
+    root.querySelectorAll(`[${YILIN_ATTR}]`).forEach((n) => n.remove());
+    root.querySelectorAll(`[${HOST_ATTR}]`).forEach((n) => n.removeAttribute(HOST_ATTR));
+    root.querySelectorAll(`[${SKIP_ATTR}]`).forEach((n) => n.removeAttribute(SKIP_ATTR));
+    // Unwrap the paragraphs we wrapped, leaving the page exactly as it was found.
+    root.querySelectorAll(`[${LINE_ATTR}]`).forEach((n) => n.replaceWith(...n.childNodes));
+    (root === doc ? doc : (root as ShadowRoot)).querySelector(`#${STYLE_ID}`)?.remove();
+  }
   doc.documentElement.removeAttribute(MODE_ATTR);
-  // Unwrap the paragraphs we wrapped, leaving the page exactly as it was found.
-  doc.querySelectorAll(`[${LINE_ATTR}]`).forEach((n) => n.replaceWith(...n.childNodes));
-  doc.getElementById(STYLE_ID)?.remove();
-  for (const sr of shadowRootsWithStyle) sr.querySelector(`#${STYLE_ID}`)?.remove();
 }
 
 export function buildStyle(settings: Settings): string {

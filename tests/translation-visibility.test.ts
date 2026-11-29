@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { flushVisibilityChecks, removeTranslation, renderTranslation } from '../src/content/renderer';
+import { flushVisibilityChecks, removeAllTranslations, removeTranslation, renderTranslation } from '../src/content/renderer';
 
 /**
  * Translations the page's own layout hides (doc/12 §27). jsdom does no layout, so the two things
@@ -211,6 +211,26 @@ describe('a translation the page would hide', () => {
 
     flushVisibilityChecks();
     expect(translationIn(side)).toBe(node);
+  });
+
+  it('restores a page whose paragraphs live inside shadow roots, not just document.body', () => {
+    // MSN keeps its whole feed inside shadow roots -- 159 of them on one load. removeAllTranslations
+    // queried `doc.querySelectorAll` alone, which never crosses a shadow boundary, so "显示原文"
+    // found nothing to undo in any of them: the Chinese stayed forever, and only a page with no
+    // shadow DOM at all (CNN, say) ever actually got restored. Reported by the reader as "restoring
+    // the original doesn't work, just on this one site" -- it was every shadow-DOM site, not MSN
+    // specifically; MSN is simply the one built entirely out of them.
+    document.body.innerHTML = '<div id="host"></div>';
+    const sr = document.getElementById('host')!.attachShadow({ mode: 'open' });
+    sr.innerHTML = '<p id="card">A headline inside a shadow root.</p>';
+    const card = sr.getElementById('card')!;
+    renderTranslation(card, done('在影子根里的一条标题。'), 's1');
+    expect(translationIn(card)).not.toBeNull();
+
+    removeAllTranslations(document);
+    expect(translationIn(card)).toBeNull();
+    expect(card.hasAttribute('data-yilin-host')).toBe(false);
+    expect(card.textContent).toBe('A headline inside a shadow root.');
   });
 
   it('leaves a paragraph untranslated when its text comes from something position: fixed', () => {
