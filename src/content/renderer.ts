@@ -31,7 +31,16 @@ function textHost(el: Element): Element {
     if ([...host.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && hasText(n))) return host;
     const withText = [...host.children].filter((c) => !c.hasAttribute(YILIN_ATTR) && hasText(c));
     if (withText.length !== 1) return host;
-    host = withText[0]!;
+    const next = withText[0]!;
+    // A custom element (always hyphenated per the HTML spec) is a black box: whatever it does with
+    // its light-DOM children is its own template's business, often a single <slot> that was never
+    // meant to receive a second node. Appending our translation inside one is appending into code
+    // we cannot see and did not write (MSN's "skip to content" link, a <fluent-button>, 2026-11-29
+    // -- the component's own rendering of its light-DOM children did something unpredictable with
+    // it). The translation goes after the custom element instead, as this container's own child,
+    // same place a plain element with no text of its own would have put it.
+    if (next.tagName.includes('-')) return host;
+    host = next;
   }
 }
 
@@ -256,6 +265,9 @@ function runChecks(): void {
 
 function checkSoon(node: HTMLElement, view: Window | null): void {
   if ((node as Checkable)[CHECKED]) return;
+  // Marked by renderTranslation when the original was already a sliver before we touched it: this
+  // translation is in accessibility-only content, and is left exactly where it was put.
+  if (node.dataset.hiddenOriginal !== undefined) return;
   toCheck.add(node);
   if (frame || !view?.requestAnimationFrame) return;
   frame = view.requestAnimationFrame(runChecks);
@@ -306,7 +318,51 @@ export function renderTranslation(el: Element, state: RenderState, segmentId: st
   // mutated: removed, restored, removed again, with the button flickering between translating and
   // done (MSN, 2026-11-29). Whichever reason the audit had for withdrawing it still holds.
   if (el.hasAttribute(SKIP_ATTR)) return;
+  // A paragraph whose actual text comes from something the page took out of normal flow --
+  // position: fixed/absolute/sticky -- has nowhere safe for `append()` to put a translation.
+  // Appending is a flow operation: the translation becomes a plain in-flow sibling, landing
+  // wherever document flow puts it, while the real text renders at whatever fixed/absolute
+  // coordinate the page gave it. Those are not the same place. MSN's "skip to content" link is a
+  // `<fluent-button style="position: fixed; top: 36px">` several layers inside a plain `<div>`
+  // that textHost()/insertionPoint() resolve the append to (a custom element, which we no longer
+  // descend into); our translation landed 36px lower, in normal flow, instead of next to the real
+  // text -- which read as "the English disappeared" (it never moved; the Chinese appeared
+  // somewhere else on screen entirely). Checked on the element itself and one layer of children,
+  // which is where `textHost()` can still land even after that fix -- not a deep walk, because
+  // nothing past that is where an append would actually go. There is no general fix for appending
+  // into an arbitrary out-of-flow context, so this is left untranslated rather than guessed at:
+  // these are almost always navigational chrome (skip links, floating toggles), where a missing
+  // translation costs nothing and a misplaced one costs a broken-looking page.
+  const view = el.ownerDocument.defaultView;
+  const outOfFlow = (e: Element) => {
+    // getComputedStyle throws for some non-HTML elements jsdom's CSSOM does not fully support
+    // (MathML's <math> among this file's own test fixtures) -- never a real page's own styling
+    // question, so the honest answer there is "don't know", not "crash the whole render".
+    try {
+      const p = view?.getComputedStyle(e).position;
+      return p === 'fixed' || p === 'absolute' || p === 'sticky';
+    } catch {
+      return false;
+    }
+  };
+  if (view && (outOfFlow(el) || [...el.children].some(outOfFlow))) {
+    el.setAttribute(SKIP_ATTR, '');
+    return;
+  }
+  // A paragraph already pinned to a sliver before we touch it — typically one or two pixels on a
+  // side — is the standard "visually hidden, screen readers only" technique (a skip-to-content
+  // link is the usual example): not display:none or visibility:hidden, which isHidden() already
+  // excludes, just clipped to nothing for sighted readers on purpose. The audit cannot tell that
+  // apart from a paragraph a careless layout clipped by accident, and rescuing the first kind
+  // means putting Chinese text where English was never meant to be seen either (MSN, 2026-11-29:
+  // a skip-nav row, invisible in the original, had its translation pulled out into plain view).
+  // Measured before anything is inserted, because a compact translation appended inside a 1px box
+  // would otherwise be measured as part of a (still tiny) box that already contains it.
+  const beforeRect = el.getBoundingClientRect?.();
+  const visuallyHidden = !!beforeRect && beforeRect.width <= 2 && beforeRect.height <= 2 && beforeRect.width + beforeRect.height > 0;
   const node = translationNode(el, true, compact)!;
+  if (visuallyHidden) node.dataset.hiddenOriginal = '';
+  else delete node.dataset.hiddenOriginal;
   // Translation-only mode shrinks the original to nothing, so the size the translation should take over
   // is read now, from the paragraph as the page styles it.
   if (!node.style.getPropertyValue('--yilin-fs')) {

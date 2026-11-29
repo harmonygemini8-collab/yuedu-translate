@@ -129,6 +129,31 @@ describe('a translation the page would hide', () => {
     expect(translationIn(button)).toBe(node);
   });
 
+  it('never touches a translation whose original was already a sliver before we rendered it', () => {
+    // The standard "visually hidden, screen readers only" technique (a skip-to-content link is the
+    // usual example): not display:none, which isHidden() already excludes from translation
+    // entirely, just clipped to a pixel or two inside an overflow:hidden box on purpose. Without
+    // this guard the clipped box reads exactly like a clamped headline (doc/12 §27) and the
+    // translation gets hoisted out of it -- showing Chinese text where English was never meant to
+    // be seen either (MSN's skip-nav, 2026-11-29).
+    document.body.innerHTML = '<div id="box"><a id="skip" href="#main">Skip to content</a></div>';
+    const box = document.getElementById('box')!;
+    const skip = document.getElementById('skip')!;
+    // Already a sliver before any translation is rendered -- this is what the guard reads.
+    skip.getBoundingClientRect = () => rect(0, 1, 0, 1);
+    renderTranslation(skip, done('跳到内容'), 's1', true);
+    const node = translationIn(skip)!;
+    // A box the guard would otherwise have to be rescued out of, were it not skipped outright.
+    layout(new Map([
+      [box, { rect: rect(0, 1, 0, 1), overflow: 'hidden' }],
+      [skip, { rect: rect(0, 1, 0, 1), overflow: 'hidden' }],
+      [node, { rect: rect(0, 1, 0, 1) }],
+    ]));
+    flushVisibilityChecks();
+    expect(translationIn(skip)).toBe(node);
+    expect(skip.contains(node)).toBe(true);
+  });
+
   it('takes a block translation back out when it stacks into a sliver', () => {
     // MSN's footer, 2026-11-29: one row of legal links is a single segment, and its translation
     // landed in a box a few characters wide, stacking into a column beside the real footer. Every
@@ -186,6 +211,44 @@ describe('a translation the page would hide', () => {
 
     flushVisibilityChecks();
     expect(translationIn(side)).toBe(node);
+  });
+
+  it('leaves a paragraph untranslated when its text comes from something position: fixed', () => {
+    // MSN's "skip to content" link, 2026-11-29, traced down to the exact mechanism with the
+    // reader's own diagnostics: a <fluent-button style="position: fixed; top: 36px"> nested inside
+    // a plain <div> (the segment, because the custom element's text otherwise merges into it).
+    // Appending the translation to the div put it in normal document flow -- 36px further down,
+    // wherever flow happened to place it -- while the real text kept rendering at its own fixed
+    // viewport coordinate. Two different places on screen; the reader saw only the Chinese one and
+    // reasonably concluded the English had vanished. It never moved.
+    if (!customElements.get('fluent-button')) customElements.define('fluent-button', class extends HTMLElement {});
+    document.body.innerHTML = '<div id="wrap"><fluent-button id="btn" style="position: fixed; top: 36px;">Skip to content</fluent-button></div>';
+    const wrap = document.getElementById('wrap')!;
+    const btn = document.getElementById('btn')!;
+    renderTranslation(wrap, done('跳到内容'), 's1', true);
+    expect(translationIn(wrap)).toBeNull();
+    expect(wrap.hasAttribute('data-yilin-skip')).toBe(true);
+    expect(btn.textContent).toBe('Skip to content');
+  });
+
+  it('never inserts a translation inside an unknown custom element', () => {
+    // MSN's "skip to content" link is a <fluent-button class="skip-to-link stealth">Skip to
+    // content</fluent-button> -- a custom element, always hyphenated per the HTML spec, wrapped in
+    // a plain <div> that becomes the segment because nothing else in it carries words of its own.
+    // textHost() used to walk all the way down into the custom element looking for its innermost
+    // text-bearing node, and append our translation as a NEW light-DOM child of it -- a black box
+    // whose own template does whatever it does with its children, often a single <slot> never
+    // meant to receive a second node. The translation belongs in the wrapper we control, after the
+    // custom element, not inside code we cannot see and did not write.
+    if (!customElements.get('fluent-button')) customElements.define('fluent-button', class extends HTMLElement {});
+    document.body.innerHTML = '<div id="wrap"><fluent-button id="btn" class="skip-to-link stealth">Skip to content</fluent-button></div>';
+    const wrap = document.getElementById('wrap')!;
+    const btn = document.getElementById('btn')!;
+    renderTranslation(wrap, done('跳到内容'), 's1', true);
+    const node = translationIn(wrap)!;
+    expect(btn.contains(node)).toBe(false);
+    expect(wrap.contains(node)).toBe(true);
+    expect(btn.textContent).toBe('Skip to content');
   });
 
   it('puts a retry button, but never a sentence, into interface text that failed', () => {
