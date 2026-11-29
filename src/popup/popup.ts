@@ -17,12 +17,13 @@ import {
   loadAuthToken,
   needsBackend,
   syncAvailability,
+  withHandoff,
   type Account,
 } from '../shared/api';
 import { applyTranslations, createTranslator, resolveUiLang, type Translator } from '../shared/i18n';
 import { enhanceEngineSelect } from '../shared/engine-picker';
 import { createLangPicker, type LangPicker } from '../shared/lang-picker';
-import { HOMEPAGE_URL } from '../shared/links';
+import { FILES_URL, HOMEPAGE_URL, RATING_PROMPT_THRESHOLD, storeUrlFor } from '../shared/links';
 import {
   ALL_SITES_ORIGINS,
   isSiteDisabled,
@@ -58,7 +59,7 @@ const POOL_OF: Partial<Record<EngineChoice, keyof Account['quotas']>> = {
   'qwen-free': 'free_daily',
   'glm-free': 'free_daily',
   'hunyuan-mt': 'free_daily',
-  google: 'pro_standard', openai: 'pro_standard', 'openai-premium': 'pro_premium',
+  google: 'pro_standard', openai: 'pro_standard', 'qwen-premium': 'pro_standard', deepseek: 'pro_standard',
 };
 
 /**
@@ -114,7 +115,11 @@ function render(state: PageState) {
     ...(pending ? [t('count.pending', { n: pending })] : []),
   ].join(' · ');
   const text = {
-    idle: t('status.idle'),
+    // Shown once as an empty-state hint used to read "Click Translate to start reading side by
+    // side" — removed (reported 2026-11-04: with the new doc-translate card below it, the popup
+    // grew tall enough to scroll; this line was the first thing to go since the button right below
+    // it already says "翻译").
+    idle: '',
     translating: t('status.translating', { counts }),
     done: total ? t('status.done', { counts }) : t('status.noContent'),
     stopped: t('status.stopped', { counts }),
@@ -173,7 +178,42 @@ async function init() {
   uiLangCode = uiLang;
   t = createTranslator(uiLang);
   applyTranslations(document, uiLang, t);
-  $<HTMLAnchorElement>('home-link').href = HOMEPAGE_URL;
+  const homeLink = $<HTMLAnchorElement>('home-link');
+  const docLink = $<HTMLAnchorElement>('doc-translate');
+  homeLink.href = HOMEPAGE_URL;
+  docLink.href = FILES_URL;
+  // Handed off (doc/15 §5.4) so the website signs in as the same account the extension already is,
+  // instead of whatever stale session its own localStorage happened to have. Plain <a>s, so this
+  // goes on click: preventDefault, mint the one-time state, then navigate this tab.
+  // Awaited before chrome.tabs.create, not raced against it: window.close() below would abort
+  // withHandoff's in-flight request if fired first, same as any other fetch from a closing popup.
+  homeLink.addEventListener('click', (e) => {
+    e.preventDefault();
+    void withHandoff(HOMEPAGE_URL).then(async (url) => { await chrome.tabs.create({ url }); window.close(); });
+  });
+  docLink.addEventListener('click', (e) => {
+    e.preventDefault();
+    void withHandoff(FILES_URL).then(async (url) => { await chrome.tabs.create({ url }); window.close(); });
+  });
+
+  // Store-rating prompt (doc/03 FR-38 §rating): shown once, the first popup open after the reader
+  // crosses the threshold, regardless of which button they press -- asking again after "no thanks"
+  // would be the annoying kind of popup this is trying not to be.
+  if (settings.pagesTranslated >= RATING_PROMPT_THRESHOLD && !settings.ratingPromptDismissed) {
+    const ratingSection = $('rating');
+    $('rating-body').textContent = t('rating.body', { n: settings.pagesTranslated });
+    ratingSection.hidden = false;
+    const dismissRating = () => {
+      ratingSection.hidden = true;
+      void saveSettings({ ratingPromptDismissed: true });
+    };
+    $('rating-dismiss').addEventListener('click', dismissRating);
+    $<HTMLButtonElement>('rating-rate').addEventListener('click', () => {
+      void chrome.tabs.create({ url: storeUrlFor(navigator.userAgent) });
+      dismissRating();
+    });
+  }
+
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
 
   const targetSelect = $<HTMLSelectElement>('target-lang');

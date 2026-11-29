@@ -126,6 +126,76 @@ describe('subtitle translation (FR-19)', () => {
       expect(translate).toHaveBeenCalledTimes(1);
     });
 
+    it('shows the newest caption when the file overlaps its cues, not all of them stacked', async () => {
+      // Files converted from broadcast captions overlap their cues, each repeating the growing
+      // text. Drawing every cue whose span covers the moment stacked the same sentence several
+      // times over, oldest first -- a block of text where there should be one line.
+      const body = [
+        'WEBVTT',
+        '',
+        '00:00:01.000 --> 00:00:05.000',
+        'Caught my eye',
+        '',
+        '00:00:02.000 --> 00:00:05.000',
+        'Caught my eye I know it caught yours',
+        '',
+      ].join('\n');
+      const feed = fakeFeed([]);
+      translator({ translate: echo('译：'), settings: settings(), pollMs: 10, feeds: () => [{ video: video(), feed }] });
+      await flush();
+      send({ body });
+      await flush();
+      play(3);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(overlayText().map((line) => line.text)).toEqual([
+        'Caught my eye I know it caught yours',
+        '译：Caught my eye I know it caught yours',
+      ]);
+    });
+
+    it('drops the player\'s own timing once a line it drew is found in the file', async () => {
+      // Bloomberg's player draws its captions about 10s early (doc/12 §23), so matching a line it
+      // drew is only evidence that the file is this video's -- the times still come from the file.
+      const body = 'WEBVTT\n\n00:00:00.000 --> 00:00:03.000\nA long enough line to match on\n\n00:00:04.000 --> 00:00:08.000\nAnother long enough line here\n';
+      const mine = fakeFeed(['A long enough line to match on']);
+      translator({ translate: echo('译：'), settings: settings(), pollMs: 10, feeds: () => [{ video: video(), feed: mine }] });
+      await flush();
+      send({ body });
+      await flush();
+      mine.show('A long enough line to match on');
+      play(4.5);
+      await new Promise((r) => setTimeout(r, 30));
+      // What the file says belongs at 4.5s, not the line the player is still showing.
+      expect(translationShown()).toBe('译：Another long enough line here');
+    });
+
+    it('will not put one clip\'s caption file over another player on the same page', async () => {
+      // A news homepage runs several players and plays through a list, and the file the hook
+      // catches names no video. Showing it anyway put one clip's captions over another clip's
+      // picture -- text belonging to neither what was on screen nor what was being said. A less
+      // precise caption that is about the right clip beats a precise one about the wrong clip.
+      document.body.insertAdjacentHTML('beforeend', '<video id="second"></video>');
+      const second = document.getElementById('second') as HTMLVideoElement;
+      second.getBoundingClientRect = () => RECT;
+      const mine = fakeFeed(['On screen now.']);
+      const theirs = fakeFeed([]);
+      translator({
+        translate: echo('译：'),
+        settings: settings(),
+        pollMs: 10,
+        feeds: () => [{ video: video(), feed: mine }, { video: second, feed: theirs }],
+      });
+      await flush();
+      send({});
+      await flush();
+      play(1.2);
+      mine.show('On screen now.');
+      await new Promise((r) => setTimeout(r, 30));
+      const shown = overlayText().map((line) => line.text);
+      expect(shown).toContain('On screen now.');
+      expect(shown).not.toContain('First line');
+    });
+
     it('translates from where the viewer is, not from the start of the file', async () => {
       play(4.5);
       const feed = fakeFeed([], { live: true });
@@ -374,7 +444,7 @@ describe('subtitle translation (FR-19)', () => {
     translator({ translate: echo('一行'), settings: settings({ subtitleBackground: '#1f8a70' }), feeds: () => [{ video: video(), feed }] });
     await flush();
     expect(document.getElementById('yilin-subtitle-colour')!.textContent).toMatch(
-      /\.yilin-subtitle-source,\s*\.yilin-subtitle-translation\s*{[^}]*background: #1f8a70/,
+      /\.yilin-subtitle \.yilin-subtitle-source,\s*\.yilin-subtitle \.yilin-subtitle-translation\s*{[^}]*background: #1f8a70/,
     );
   });
 
@@ -404,28 +474,124 @@ describe('subtitle translation (FR-19)', () => {
       translate: echo('拖我'),
       settings: settings(),
       feeds: () => [{ video: video(), feed }],
-      offset: { x: 10, y: -20 },
+      // A fraction of the picture, not a pixel count: the same spot has to mean the same thing
+      // over a 350px article embed and full-screen.
+      offset: { x: 0.1, y: -0.05 },
       onOffsetChange: (offset) => saved.push(offset),
     });
     await flush();
     feed.show('Drag me.');
     const overlay = document.querySelector('[data-yilin="subtitle"]') as HTMLElement;
     // Starts at the saved offset, not at the default spot.
-    expect(overlay.style.left).toBe('110px');
-    expect(overlay.style.top).toBe(`${50 + 360 * 0.74 - 20}px`);
+    expect(overlay.style.left).toBe(`${100 + 640 * 0.1}px`);
+    expect(overlay.style.top).toBe(`${50 + 360 * (0.74 - 0.05)}px`);
 
     const press = (type: string, x: number, y: number) =>
       overlay.dispatchEvent(Object.assign(new Event(type, { bubbles: true, cancelable: true }), { pointerId: 1, clientX: x, clientY: y }));
     press('pointerdown', 200, 200);
     press('pointermove', 230, 180);
-    expect(overlay.style.left).toBe('140px');
-    expect(overlay.style.top).toBe(`${50 + 360 * 0.74 - 40}px`);
+    const movedX = 0.1 + 30 / 640;
+    const movedY = -0.05 - 20 / 360;
+    expect(overlay.style.left).toBe(`${100 + 640 * movedX}px`);
+    expect(overlay.style.top).toBe(`${50 + 360 * (0.74 + movedY)}px`);
     press('pointerup', 230, 180);
-    expect(saved).toEqual([{ x: 40, y: -40 }]);
+    expect(saved).toEqual([{ x: movedX, y: movedY }]);
 
     subs.resetPosition();
     expect(overlay.style.left).toBe('100px');
     expect(saved.at(-1)).toEqual({ x: 0, y: 0 });
+  });
+
+  it('sizes and places the captions from the picture when the player goes fullscreen', async () => {
+    // The regression this pins: players fullscreen a container and leave the <video> box at its
+    // windowed size (Bloomberg's reads ~300px with the video filling the screen). Measuring that
+    // box gave article-embed sizes on a 1920px picture, so fullscreen captions stayed tiny.
+    const feed = fakeFeed(['Full screen.']);
+    translator({ translate: echo('全屏'), settings: settings(), feeds: () => [{ video: video(), feed }] });
+    await flush();
+    feed.show('Full screen.');
+    const overlay = document.querySelector('[data-yilin="subtitle"]') as HTMLElement;
+    expect(overlay.style.getPropertyValue('--yilin-cap')).toBe(`${15 + (640 - 350) * 0.0131}px`);
+
+    const shell = document.createElement('div');
+    shell.getBoundingClientRect = () => ({ ...RECT, left: 0, top: 0, width: 1920, height: 1080 }) as DOMRect;
+    document.body.append(shell);
+    // The player fullscreens its container with the <video> inside it, and leaves that box at its
+    // windowed size -- which is exactly why the container has to be what gets measured.
+    shell.append(video());
+    Object.defineProperty(document, 'fullscreenElement', { value: shell, configurable: true });
+    document.dispatchEvent(new Event('fullscreenchange'));
+    try {
+      // 3% of the picture, not of the stale <video> box -- and the ceiling leaves room to get there.
+      expect(overlay.style.getPropertyValue('--yilin-cap')).toBe(`${15 + (1920 - 350) * 0.0131}px`);
+      expect(overlay.style.width).toBe('1920px');
+      // Only the fullscreen element's subtree is drawn, so the overlay has to move in there.
+      expect(overlay.parentElement).toBe(shell);
+    } finally {
+      Object.defineProperty(document, 'fullscreenElement', { value: null, configurable: true });
+    }
+  });
+
+  it('outranks the player\'s own CSS, which in fullscreen applies to our overlay', async () => {
+    // The bug this pins: fullscreen forces the overlay inside the player (only the fullscreen
+    // element's subtree is drawn), so the player's stylesheet starts matching it. Bloomberg's
+    // video.js has a descendant rule that beat a single-class selector and rendered the captions at
+    // 12px while --yilin-cap correctly read 35.67px. A computed size is worth nothing if the
+    // cascade throws it away, so the selector is two classes deep and the declaration !important.
+    const feed = fakeFeed(['Cascade.']);
+    translator({ translate: echo('层叠'), settings: settings(), feeds: () => [{ video: video(), feed }] });
+    await flush();
+    feed.show('Cascade.');
+    const sheet = document.getElementById('yilin-subtitle-style')!.textContent!;
+    expect(sheet).toMatch(/\.yilin-subtitle \.yilin-subtitle-line\s*\{[^}]*font-size:[^;]*!important/);
+    expect(sheet).toMatch(/\.yilin-subtitle \.yilin-subtitle-source\s*\{[^}]*font-size:[^;]*!important/);
+    // Everything that decides how the caption reads, not only its size: a player rule for any one
+    // of these would distort the block just as effectively.
+    for (const property of ['display', 'max-width', 'padding', 'line-height', 'font-family']) {
+      expect(sheet, property).toMatch(new RegExp(`${property}:[^;]*!important`));
+    }
+    // The cascade itself is not checked here: jsdom resolves neither var() nor !important ordering
+    // in getComputedStyle, so a live assertion would pass against the broken sheet too.
+  });
+
+  it('draws only the fullscreen player, not every player on the page', async () => {
+    // A news page runs several players at once. Fullscreen moves every drawn overlay into the
+    // fullscreen element, and each one measures that same element, so they all land in one spot --
+    // two sets of captions on top of each other, from different videos.
+    document.body.insertAdjacentHTML('beforeend', '<video id="other"></video>');
+    const other = document.getElementById('other') as HTMLVideoElement;
+    other.getBoundingClientRect = () => ({ ...RECT, top: 900 }) as DOMRect;
+    const mine = fakeFeed(['Mine.']);
+    const theirs = fakeFeed(['Theirs.']);
+    translator({ translate: echo('译'), settings: settings(), feeds: () => [{ video: video(), feed: mine }, { video: other, feed: theirs }] });
+    await flush();
+    mine.show('Mine.');
+    theirs.show('Theirs.');
+    expect(document.querySelectorAll('[data-yilin="subtitle"]')).toHaveLength(2);
+
+    const shell = document.createElement('div');
+    shell.getBoundingClientRect = () => ({ ...RECT, left: 0, top: 0, width: 1920, height: 1080 }) as DOMRect;
+    document.body.append(shell);
+    shell.append(video());
+    Object.defineProperty(document, 'fullscreenElement', { value: shell, configurable: true });
+    document.dispatchEvent(new Event('fullscreenchange'));
+    try {
+      expect(document.querySelectorAll('[data-yilin="subtitle"]')).toHaveLength(1);
+      expect(document.querySelector('[data-yilin="subtitle"]')!.parentElement).toBe(shell);
+    } finally {
+      Object.defineProperty(document, 'fullscreenElement', { value: null, configurable: true });
+    }
+  });
+
+  it('ignores a drag position saved as pixels by an older version', async () => {
+    const feed = fakeFeed(['Old save.']);
+    // 10 and -20 were pixels; read as fractions they would put the captions off the picture.
+    translator({ translate: echo('旧'), settings: settings(), feeds: () => [{ video: video(), feed }], offset: { x: 10, y: -20 } });
+    await flush();
+    feed.show('Old save.');
+    const overlay = document.querySelector('[data-yilin="subtitle"]') as HTMLElement;
+    expect(overlay.style.left).toBe('100px');
+    expect(overlay.style.top).toBe(`${50 + 360 * 0.74}px`);
   });
 
   it('stopping removes the overlay, the style and the hold on the player', async () => {
@@ -459,8 +625,31 @@ describe('reading a player', () => {
     // Line breaks inside a cue are joined: the translator gets one sentence, not two fragments.
     expect(feed.all()).toEqual(['First line', 'Second line']);
     expect(feed.active()).toEqual(['First line']);
+    // A VOD's whole caption file is known up front and every cue is final -- never treated as one
+    // that needs to settle before it is worth translating.
+    expect(feed.live).toBe(false);
     feed.release();
     expect(track.mode).toBe('showing');
+  });
+
+  it('treats a real text track on a live stream the same as captions a player draws itself (real report, 2026-11-23)', () => {
+    // Bloomberg (and other live-news players) keep a hidden kind="subtitles" track permanently
+    // attached to a live video and feed it cues from their own live captioning/ASR, independent of
+    // whatever the player's own "CC" button shows -- the report was translated captions showing up
+    // on a stream whose visible CC toggle looked off, with no speech recognition of our own to have
+    // produced them. Without `live: true` those cues went through the "translate once, from an
+    // already-complete file" path, re-requesting a translation for every ASR micro-revision and
+    // blanking the overlay on every brief gap between cues.
+    const track = {
+      mode: 'disabled', kind: 'subtitles', cues: [{ text: 'partial wor' }], activeCues: [{ text: 'partial wor' }],
+      addEventListener: () => {}, removeEventListener: () => {},
+    } as unknown as TextTrack;
+    const liveVideo = { duration: Infinity } as HTMLVideoElement;
+    expect(trackFeed(track, liveVideo).live).toBe(true);
+    // Infinity is the common case, but the HTML spec also leaves duration NaN before metadata loads.
+    expect(trackFeed(track, { duration: NaN } as HTMLVideoElement).live).toBe(true);
+    // A VOD with a known length is unaffected even when `video` is passed through.
+    expect(trackFeed(track, { duration: 600 } as HTMLVideoElement).live).toBe(false);
   });
 
   it('reads captions a player draws itself, hides its own line, and reacts when it changes', async () => {

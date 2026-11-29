@@ -278,6 +278,26 @@ describe('TranslationController', () => {
     expect(document.querySelectorAll('[data-yilin-retry]')).toHaveLength(3);
   });
 
+  it('notices a card recycled inside a shadow root, instead of leaving the old translation on it', async () => {
+    // MSN, 2026-11-29: the feed recycles a card's DOM as the reader scrolls, swapping in the next
+    // story's headline while the element itself stays put. A MutationObserver stops at a shadow
+    // boundary, so watching document.body heard nothing, the segment was never re-read, and the
+    // previous story's translation sat under the new headline -- every card showed someone else's
+    // story. The observer now watches each shadow root as well.
+    document.body.innerHTML = '<div id="host"></div>';
+    const sr = document.getElementById('host')!.attachShadow({ mode: 'open' });
+    sr.innerHTML = '<p id="card">Netanyahu offers to step down</p>';
+    controller = createController();
+    controller.start();
+    const card = sr.getElementById('card')!;
+    await until(() => card.textContent!.includes('ZH:Netanyahu offers to step down'));
+
+    // The page recycles the card: same element, next story's text.
+    card.replaceChildren('Avengers Doomsday - official final trailer');
+    await until(() => card.textContent!.includes('ZH:Avengers Doomsday - official final trailer'));
+    expect(card.textContent).not.toContain('ZH:Netanyahu');
+  });
+
   it('translates content added after start', async () => {
     controller = createController();
     controller.start();

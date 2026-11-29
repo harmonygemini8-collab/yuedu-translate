@@ -19,6 +19,8 @@ const LOGOS: Record<string, string> = {
   'hunyuan-mt': 'hunyuan',
   openai: 'openai',
   'openai-premium': 'openai',
+  'qwen-premium': 'qwen',
+  deepseek: 'deepseek',
 };
 
 /**

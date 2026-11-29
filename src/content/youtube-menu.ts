@@ -10,6 +10,7 @@
 
 import { createTranslator, resolveUiLang, type MessageKey } from '../shared/i18n';
 import { PANEL_STYLE, brandIcon, buildPanel, swallowEvents, type PanelDeps } from './subtitle-panel';
+import { UI_HOST_ATTR } from './extractor';
 
 export interface YoutubeMenuDeps extends PanelDeps {
   doc: Document;
@@ -93,7 +94,9 @@ export function createYoutubeMenu(deps: YoutubeMenuDeps): YoutubeMenu {
     if (!host) {
       host = doc.createElement('div');
       host.id = HOST_ID;
-      host.setAttribute('data-yilin', 'youtube-menu');
+      // Not `data-yilin` -- see floating.ts's own comment on the same line; removeAllTranslations()
+      // would otherwise delete this button on every restore()/stop().
+      host.setAttribute(UI_HOST_ATTR, 'youtube-menu');
       host.attachShadow({ mode: 'open' });
       swallow(host);
       container.append(host);

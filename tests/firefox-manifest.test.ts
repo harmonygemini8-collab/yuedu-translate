@@ -21,7 +21,7 @@ describe('Firefox manifest', () => {
     expect(chrome.minimum_chrome_version).toBeDefined();
   });
 
-  it('drops the Chrome-only version and keeps every permission the same', () => {
+  it('drops the Chrome-only version and keeps the same permissions', () => {
     expect(firefox.minimum_chrome_version).toBeUndefined();
     expect(firefox.permissions).toEqual(chrome.permissions);
     expect(firefox.optional_host_permissions).toEqual(chrome.optional_host_permissions);

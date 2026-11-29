@@ -9,7 +9,10 @@ export const FIREFOX_ANDROID_MIN_VERSION = '142.0';
 
 /** Returns a new manifest for Firefox; the one given (the Chrome one) is not touched. */
 export function firefoxManifest(manifest) {
-  const { minimum_chrome_version: _chromeOnly, background, ...rest } = manifest;
+  // externally_connectable is dropped: Firefox does not implement it (bug 1319168, still open), so web
+  // pages get no runtime.sendMessage there and the key would only earn an "unexpected property" warning.
+  // The website treats a Firefox visitor as "extension not detected" instead (doc/10 ADR-38).
+  const { minimum_chrome_version: _chromeOnly, externally_connectable: _noFirefoxSupport, background, ...rest } = manifest;
   const entry = background?.service_worker ?? 'background.js';
   return {
     ...rest,

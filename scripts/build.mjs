@@ -67,6 +67,12 @@ async function copyStatic() {
   // browsers read it as 0.4.1; write that, and let Chrome show the name as written.
   manifest.version = written.split('.').map((part) => String(Number(part))).join('.');
   if (!isFirefox && manifest.version !== written) manifest.version_name = written;
+  // Development builds also answer the website's "installed?" ping from a local preview
+  // (`npm run site`, :4174), so the PDF page's extension gate can be tried before deploying
+  // (doc/10 ADR-38). Store builds keep the manifest's single origin.
+  if (!isPublic && manifest.externally_connectable) {
+    manifest.externally_connectable.matches = [...manifest.externally_connectable.matches, 'http://localhost/*', 'http://127.0.0.1/*'];
+  }
   const output = isFirefox ? firefoxManifest(manifest) : manifest;
   // No host_permissions at all: both translation endpoints answer cross-origin requests with
   // permissive CORS (Google's with `*`, ours by echoing a chrome-extension:// origin), so the

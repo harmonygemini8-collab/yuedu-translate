@@ -62,9 +62,10 @@ export const ENGINE_OPTIONS = {
   'qwen-free': 'Qwen3-8B（免费）',
   'glm-free': 'GLM-4-9B（免费）',
   'hunyuan-mt': '混元翻译 MT-7B（免费）',
+  deepseek: 'DeepSeek Flash（VIP）',
+  'qwen-premium': 'Qwen3.8 Flash（VIP）',
   google: '谷歌翻译（官方 API）',
   openai: 'OpenAI（VIP）',
-  'openai-premium': 'OpenAI 高质量（VIP）',
   custom: '自带密钥（OpenAI 兼容）',
 } as const;
 
@@ -78,7 +79,8 @@ export const ENGINE_TIERS: Record<EngineChoice, 'free' | 'paid'> = {
   'hunyuan-mt': 'free',
   google: 'paid',
   openai: 'paid',
-  'openai-premium': 'paid',
+  'qwen-premium': 'paid',
+  deepseek: 'paid',
   custom: 'free',
 };
 
@@ -97,7 +99,8 @@ export const ENGINE_LANGUAGES: Record<EngineChoice, readonly TargetLang[]> = {
   // Cantonese on the official Google API is not confirmed for the basic model, so it stays off.
   google: ALL_TARGETS.filter((lang) => lang !== 'yue'),
   openai: ALL_TARGETS,
-  'openai-premium': ALL_TARGETS,
+  'qwen-premium': ALL_TARGETS,
+  deepseek: ALL_TARGETS,
   custom: ALL_TARGETS,
 };
 
@@ -113,7 +116,10 @@ export const LANGUAGE_GROUPS: readonly { readonly id: string; readonly langs: re
   { id: 'africa', langs: ['sw'] },
 ];
 
-export const engineSupports = (engine: EngineChoice, lang: TargetLang) => ENGINE_LANGUAGES[engine].includes(lang);
+export const engineSupports = (engine: EngineChoice | string, lang: TargetLang) => {
+  const languages = ENGINE_LANGUAGES[engine as EngineChoice];
+  return languages ? languages.includes(lang) : false;
+};
 
 /**
  * What to translate: `article` reads like a reader view, only the main text; `page` also
@@ -193,6 +199,10 @@ export interface Settings {
   /** Keep a trace of what reading aloud does and show it on the page, for chasing a problem on a real device. */
   debugReading: boolean;
   privacyAcknowledged: boolean;
+  /** Top-level pages the reader has had translated (doc/03 FR-38 §rating), counted once each, not paragraphs. */
+  pagesTranslated: number;
+  /** The store-rating prompt has been shown and answered (rate or dismiss); never shown again either way. */
+  ratingPromptDismissed: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -219,6 +229,8 @@ export const DEFAULT_SETTINGS: Settings = {
   selectionLookup: true,
   debugReading: false,
   privacyAcknowledged: false,
+  pagesTranslated: 0,
+  ratingPromptDismissed: false,
 };
 
 const HOST_PATTERN = /^(?=.{1,253}$)(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))*$/;
@@ -277,6 +289,8 @@ export function sanitizeSettings(input: unknown): Settings {
     selectionLookup: typeof s.selectionLookup === 'boolean' ? s.selectionLookup : DEFAULT_SETTINGS.selectionLookup,
     debugReading: s.debugReading === true,
     privacyAcknowledged: s.privacyAcknowledged === true,
+    pagesTranslated: Number.isFinite(s.pagesTranslated) && (s.pagesTranslated as number) >= 0 ? Math.floor(s.pagesTranslated as number) : DEFAULT_SETTINGS.pagesTranslated,
+    ratingPromptDismissed: s.ratingPromptDismissed === true,
   };
 }
 

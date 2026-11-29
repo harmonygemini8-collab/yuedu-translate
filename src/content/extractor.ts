@@ -2,6 +2,16 @@ export const YILIN_ATTR = 'data-yilin';
 export const SEGMENT_ATTR = 'data-yilin-id';
 /** Wrapper we put around one visual paragraph of a block that separates them with <br>. */
 export const LINE_ATTR = 'data-yilin-line';
+/**
+ * Marks the host element of one of OUR OWN shadow-DOM widgets (floating button, selection-lookup
+ * bubble, read-aloud trace panel, video badge, the YouTube menu button) -- `collectShadowRoots`
+ * below checks this before walking into a shadow root, so the widget's own UI text (button labels,
+ * tooltips) is never mistaken for page content and translated. Deliberately NOT `YILIN_ATTR`: that
+ * one marks a TRANSLATION WRAPPER the renderer created, which `removeAllTranslations()` deletes
+ * wholesale on every `restore()` (`doc.querySelectorAll('[data-yilin]')`) -- reusing it here would
+ * make the widget itself vanish every time translation is turned off, which is the bug this exists
+ * to prevent, not cause. */
+export const UI_HOST_ATTR = 'data-yilin-ui';
 
 /** Elements that are always a paragraph of their own when they carry text. */
 const PROSE_TAGS = new Set([
@@ -36,16 +46,20 @@ const CHROME_SELECTOR =
 const EDITABLE = new Set(['', 'true', 'plaintext-only']);
 
 /**
- * A reference list entry (LaTeXML: `<li class="ltx_bibitem">` with a tag and three `ltx_bibblock`s) is authors, title, venue.
- * The authors (the first block) are left as they are: engines turn names into half-transliterations. So is a block that is
- * all italic ("arXiv preprint arXiv:1808.04444"), which is a name, not a sentence. Title and venue ("In Proceedings of …,
- * pages 120–128.") are translated, each as its own paragraph.
+ * A reference list entry (LaTeXML: `<li class="ltx_bibitem">` with a tag and, often, three `ltx_bibblock`s)
+ * is authors, title, venue. When there IS more than one block, the authors (the first block) are left as
+ * they are: engines turn names into half-transliterations. So is a block that is all italic ("arXiv preprint
+ * arXiv:1808.04444"), which is a name, not a sentence. Title and venue ("In Proceedings of …, pages 120–128.")
+ * are translated, each as its own paragraph. But LaTeXML sometimes merges authors+title+venue into a SINGLE
+ * `ltx_bibblock` (common form, e.g. "Berriman, A. E. (1956). The Babylonian Quadratic Equation. ..."). Skipping
+ * "the first block" there means skipping the only block, i.e. the whole reference never gets translated -- so
+ * the first-block skip only applies when there is a second block to translate instead.
  */
 function isReferenceNoise(el: Element): boolean {
   if (el.classList.contains('ltx_tag_bibitem')) return true;
   if (!el.classList.contains('ltx_bibblock')) return false;
   const blocks = [...(el.parentElement?.children ?? [])].filter((c) => c.classList.contains('ltx_bibblock'));
-  if (blocks[0] === el) return true;
+  if (blocks.length > 1 && blocks[0] === el) return true;
   const length = (el.textContent ?? '').trim().length;
   const italic = [...el.querySelectorAll('.ltx_font_italic')].reduce((n, e) => n + (e.textContent ?? '').length, 0);
   return length > 0 && italic >= length * 0.9;
@@ -67,7 +81,8 @@ function isExcludedElement(el: Element, scope: Scope = 'article'): boolean {
     el.classList.contains('ytp-caption-window-container') ||
     el.classList.contains('caption-window') ||
     isReferenceNoise(el) ||
-    el.hasAttribute(YILIN_ATTR)
+    el.hasAttribute(YILIN_ATTR) ||
+    el.hasAttribute(UI_HOST_ATTR)
   );
 }
 
@@ -574,6 +589,36 @@ function collect(roots: Element[], targetLang: string, pass: Pass): ExtractedSeg
 }
 
 /**
+ * Recursively collects all open shadow roots reachable from `root`.
+ * Closed shadow roots (mode: "closed") are not accessible and are silently skipped.
+ * Runs querySelectorAll on each shadow root to find nested hosts, so the full
+ * shadow tree is walked even when hosts are several levels deep.
+ *
+ * Skips a host carrying `UI_HOST_ATTR`: that is one of our own widgets (floating button, selection
+ * bubble, etc.), not page content, and its own UI text must never be extracted and translated. A
+ * real bug this was (2026-11-19): nothing excluded them, so an open MutationObserver re-scan that
+ * happened to run after one of these widgets mounted would translate its button labels/tooltips
+ * like any other page text -- and because that wrapping lives inside a SEPARATE shadow tree,
+ * `removeAllTranslations()`'s `doc.querySelectorAll('[data-yilin]')` can never reach in to undo it
+ * (`querySelectorAll` never crosses a shadow boundary), leaving the widget corrupted after
+ * "恢复原文" in a way nothing could clean up short of a page reload. Reproduced most reliably with
+ * `hunyuan-mt` because that engine translates one segment at a time under a shared rate limit
+ * (`server/providers/siliconflow.ts`'s `mode: 'plain'`), so a run stays active, and the
+ * MutationObserver stays armed, for long enough to usually still be running when `syncFloating()`
+ * inserts the floating button -- a fast batched engine usually finishes its one scan first and
+ * never gets the chance, but the same corruption is possible with any engine given the same timing.
+ */
+export function collectShadowRoots(root: ParentNode, out: ShadowRoot[] = []): ShadowRoot[] {
+  for (const el of root.querySelectorAll('*')) {
+    if (el.shadowRoot && !el.hasAttribute(UI_HOST_ATTR)) {
+      out.push(el.shadowRoot);
+      collectShadowRoots(el.shadowRoot, out);
+    }
+  }
+  return out;
+}
+
+/**
  * Prefer the page's main content area. Falls back to the whole body when the
  * page has no such landmark or when it holds only a small part of the text.
  */
@@ -589,15 +634,24 @@ const MIN_MAIN_CONTENT_SHARE = 0.25;
 export function extractSegments(root: ParentNode, targetLang: string, scope: Scope = 'article'): ExtractedSegment[] {
   const pass = new Pass(scope);
   const body = root instanceof Element ? root.ownerDocument.body : null;
+
+  // Segments from open shadow roots within `root`. Each shadow root is an independent
+  // rendering context, so a fresh Pass is used — ancestor visibility/exclusion checks
+  // from the host document do not apply inside a shadow boundary (MSN, Twitter/X, …).
+  const shadowSegs = collectShadowRoots(root).flatMap((sr) =>
+    collect([...sr.children] as Element[], targetLang, new Pass(scope)),
+  );
+
   if (!body || root !== body) {
     const roots = root instanceof Element ? [root] : [...root.children];
-    return collect(roots, targetLang, pass);
+    return [...collect(roots, targetLang, pass), ...shadowSegs];
   }
   const all = collect([body], targetLang, pass);
-  if (scope === 'page') return all;
+  if (scope === 'page') return [...all, ...shadowSegs];
   const scopes = contentRoots(body, pass);
-  if (scopes.length === 0) return all;
+  if (scopes.length === 0) return [...all, ...shadowSegs];
   const scoped = all.filter(({ el }) => scopes.some((scope) => scope.contains(el)));
   const chars = (list: ExtractedSegment[]) => list.reduce((n, s) => n + s.text.length, 0);
-  return chars(scoped) >= chars(all) * MIN_MAIN_CONTENT_SHARE ? scoped : all;
+  const main = chars(scoped) >= chars(all) * MIN_MAIN_CONTENT_SHARE ? scoped : all;
+  return [...main, ...shadowSegs];
 }

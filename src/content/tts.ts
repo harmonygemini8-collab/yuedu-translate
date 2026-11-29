@@ -1,5 +1,6 @@
 import { buildStamp, extensionVersion } from '../shared/links';
 import { collectReadableNodes, readableRoot, translatedBodyNodes } from './reader';
+import { UI_HOST_ATTR } from './extractor';
 
 /** Short pieces: Chrome's online voices tend to cut off a long utterance after about 15 seconds. */
 export function splitForSpeech(text: string, max = 160): string[] {
@@ -170,7 +171,8 @@ export class ArticleReader {
     this.doc.getElementById('yilin-trace')?.remove();
     const host = this.doc.createElement('div');
     host.id = 'yilin-trace';
-    host.setAttribute('data-yilin', 'trace');
+    // Not `data-yilin` -- see floating.ts's own comment on the same line.
+    host.setAttribute(UI_HOST_ATTR, 'trace');
     const shadow = host.attachShadow({ mode: 'open' });
     const box = this.doc.createElement('div');
     box.style.cssText = 'position:fixed;z-index:2147483647;left:8px;right:8px;bottom:8px;max-height:45vh;overflow:auto;background:#111;color:#cfe;font:11px/1.45 monospace;padding:8px;border-radius:8px;white-space:pre-wrap;word-break:break-all';

@@ -1,7 +1,7 @@
 {
   "name": "yuedu-translate",
-  "version": "0.4.01",
-  "firefoxVersion": "0.4.01",
+  "version": "0.4.39",
+  "firefoxVersion": "0.4.39",
   "private": true,
   "license": "AGPL-3.0-or-later",
   "description": "阅渡 · 双语对照翻译 — Yuedu Translate, a bilingual web reading Chrome/Firefox extension (open-core: translation pipeline, extraction and engine adapters)",

@@ -9,6 +9,7 @@ import {
   CUSTOM_KEY_KEY,
   IS_PUBLIC,
   SESSION_TOKEN_KEY,
+  cancelSubscription,
   deleteAccount,
   effectiveEngine,
   fetchAccount,
@@ -18,10 +19,14 @@ import {
   hasBackend,
   loadApiToken,
   loadCustomKey,
+  planState,
   signOut,
   syncAvailability,
+  withHandoff,
   type Account,
+  type PlanState,
 } from '../shared/api';
+import { PAYMENT_ERROR_CODES } from '../shared/messages';
 import {
   UI_LANGUAGES,
   applyTranslations,
@@ -34,7 +39,7 @@ import {
 } from '../shared/i18n';
 import { enhanceEngineSelect, type EnginePicker } from '../shared/engine-picker';
 import { createLangPicker, type LangPicker } from '../shared/lang-picker';
-import { HOMEPAGE_URL, SUPPORT_EMAIL, buildStamp, extensionVersion } from '../shared/links';
+import { HOMEPAGE_URL, SUPPORT_EMAIL, buildStamp, extensionVersion, pricingUrl, renewYearlyUrl } from '../shared/links';
 import { DEFAULT_SETTINGS, loadSettings, normalizeEndpoint, normalizeHost, saveSettings, siteOrigins, type EngineChoice, type Settings } from '../shared/settings';
 
 const form = document.getElementById('settings') as HTMLFormElement;
@@ -119,20 +124,43 @@ function accountError(error: string) {
     CODE_INVALID: 'account.codeInvalid',
     RATE_LIMITED: 'account.tooMany',
     REGISTRATION_DISABLED: 'account.notInvited',
+    // doc/27 §15.1: the payment codes share their wording with the website (`ext:paymentError.*`).
+    ...Object.fromEntries(PAYMENT_ERROR_CODES.map((code) => [code, `paymentError.${code}` as const])),
   };
   accStatus.textContent = known[error] ? t(known[error], { email: SUPPORT_EMAIL }) : t('account.failed', { error });
 }
+
+/** The plan line for each state (doc/27 §18.2); `free` has no date. */
+const PLAN_LINE: Record<Exclude<PlanState, 'free'>, MessageKey> = {
+  yearly: 'account.planVipYearly',
+  renewing: 'account.planVipRenewing',
+  canceling: 'account.planVipCanceling',
+  granted: 'account.planVipGranted',
+};
 
 function renderAccount() {
   $('signed-out').hidden = !!account;
   $('signed-in').hidden = !account;
   if (!account) return;
   $('acc-user').textContent = account.user.email;
-  $('acc-plan').textContent = account.plan.id === 'free' || !account.plan.periodEnd
-    ? t('account.planFree')
-    : t('account.planPro', { date: formatDate(account.plan.periodEnd) });
-  $('acc-trial').hidden = account.plan.id !== 'free';
-  $('acc-quotas').replaceChildren(...Object.entries(account.quotas).map(([pool, q]) => {
+  const state = planState(account.plan);
+  $('acc-plan').textContent = state === 'free' ? t('account.planFree') : t(PLAN_LINE[state], { date: formatDate(account.plan.periodEnd!) });
+  // At most one action, and none where there is nothing to do: an already-cancelled subscription
+  // runs out on its own, and a manual grant was never bought (see `planState`).
+  $('acc-upgrade').hidden = state !== 'free';
+  $('acc-buy-again').hidden = state !== 'yearly';
+  $('acc-cancel').hidden = state !== 'renewing';
+  $('acc-billing').hidden = state === 'canceling' || state === 'granted';
+  // Pro pools listed first (doc/15 §4.7): a Pro account's own task-shaped routes bill pro_standard
+  // directly, so that is the number it actually watches day to day. free_daily is still real for a
+  // Pro account -- a task-shaped job falls back to it once pro_standard runs out (§2.4's "免费服务
+  // 照常可用"), and webpage/caption translation can still draw on it directly -- just not shown
+  // first. The server's own object key order (server/plans.ts POOLS) puts free_daily first, so this
+  // reorders explicitly rather than trusting `Object.entries`.
+  const quotas = account.quotas;
+  const poolOrder: (keyof typeof quotas)[] = ['pro_standard', 'pro_premium', 'free_daily'];
+  const orderedQuotas = poolOrder.filter((pool) => quotas[pool]).map((pool) => [pool, quotas[pool]!] as const);
+  $('acc-quotas').replaceChildren(...orderedQuotas.map(([pool, q]) => {
     const li = document.createElement('li');
     const colon = currentLang.startsWith('zh') ? '：' : ': ';
     const remaining = Math.max(0, q.limit - q.used);
@@ -214,6 +242,37 @@ $('acc-logout').addEventListener('click', async () => {
   account = null;
   renderAccount();
 });
+// Buying always happens on the website (doc/27 §4.1 ①): these only open it in a new tab.
+// Handed off (doc/15 §5.4) so the website signs in as the same account the extension is already
+// signed into, instead of whatever stale session happened to be in its localStorage.
+$('acc-upgrade').addEventListener('click', () => void withHandoff(pricingUrl(currentLang)).then((url) => window.open(url, '_blank', 'noopener')));
+$('acc-buy-again').addEventListener('click', () => void withHandoff(renewYearlyUrl(currentLang)).then((url) => window.open(url, '_blank', 'noopener')));
+
+/**
+ * Cancel a monthly subscription in two clicks (doc/27 §14.4: no e-mail, no support): this button,
+ * then OK in the same native confirm the page already uses for deleting the account and clearing
+ * data. The answer is the new state, so the page shows "will not renew" at once; `GET /v1/me` is
+ * read again behind it.
+ */
+$('acc-cancel').addEventListener('click', async () => {
+  if (!account?.plan.periodEnd || planState(account.plan) !== 'renewing') return;
+  if (!confirm(t('account.cancelConfirm', { date: formatDate(account.plan.periodEnd) }))) return;
+  const button = $<HTMLButtonElement>('acc-cancel');
+  button.disabled = true;
+  accStatus.textContent = '';
+  const result = await cancelSubscription();
+  button.disabled = false;
+  if (!result.ok) {
+    accountError(result.error);
+    // Nothing to cancel any more (it ended, or changed elsewhere) or the session is gone: show what is true now.
+    if (result.error === 'NOT_APPLICABLE' || result.error === 'UNAUTHENTICATED') void refreshAccount();
+    return;
+  }
+  if (account) account = { ...account, plan: { ...account.plan, status: 'canceling', periodEnd: result.data.periodEnd, cancelAtPeriodEnd: true } };
+  renderAccount();
+  void refreshAccount();
+});
+
 $('acc-delete').addEventListener('click', async () => {
   if (!confirm(t('account.deleteConfirm'))) return;
   const result = await deleteAccount();
@@ -438,6 +497,12 @@ function fillAbout() {
   document.getElementById('about-version')!.textContent = `${extensionVersion()} · ${buildStamp()}`;
   home.href = HOMEPAGE_URL;
   home.textContent = HOMEPAGE_URL.replace(/^https?:\/\/|\/$/g, '');
+  // A plain <a>, so the handoff (doc/15 §5.4) has to go on click: preventDefault, mint the
+  // one-time state, then open. Middle-click / "open in new tab" still works via the plain href.
+  home.addEventListener('click', (e) => {
+    e.preventDefault();
+    void withHandoff(HOMEPAGE_URL).then((url) => window.open(url, '_blank', 'noopener'));
+  });
   mail.href = `mailto:${SUPPORT_EMAIL}`;
   mail.textContent = SUPPORT_EMAIL;
 }
@@ -472,7 +537,7 @@ async function init() {
       return;
     }
     const { engines, usage } = result.status;
-    const lines = (Object.keys(engines) as (keyof typeof engines)[]).filter((e) => e !== 'azure-tts').map((e) => {
+    const lines = (Object.keys(engines) as (keyof typeof engines)[]).filter((e) => e !== 'azure-tts' && e !== 'image' && e !== 'image-pro').map((e) => {
       const limit = usage.charLimits[e];
       const quota = limit !== undefined ? t('connection.quota', { used: usage.chars[e] ?? 0, limit }) : '';
       return `${t(`engine.${e}`)}: ${engines[e] ? `${t('connection.available')}${quota}` : t('connection.unavailable')}`;

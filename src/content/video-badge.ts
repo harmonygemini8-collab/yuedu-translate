@@ -11,6 +11,7 @@
 
 import { createTranslator, resolveUiLang } from '../shared/i18n';
 import { PANEL_STYLE, brandIcon, buildPanel, swallowEvents, type PanelDeps } from './subtitle-panel';
+import { UI_HOST_ATTR } from './extractor';
 
 export interface VideoBadgeDeps extends PanelDeps {
   doc: Document;
@@ -106,7 +107,9 @@ export function createVideoBadge(deps: VideoBadgeDeps): VideoBadge {
     if (!host) {
       host = doc.createElement('div');
       host.id = HOST_ID;
-      host.setAttribute('data-yilin', 'video-badge');
+      // Not `data-yilin` -- see floating.ts's own comment on the same line; removeAllTranslations()
+      // would otherwise delete this badge on every restore()/stop().
+      host.setAttribute(UI_HOST_ATTR, 'video-badge');
       Object.assign(host.style, { position: 'fixed', left: '0', top: '0', width: '0', height: '0', zIndex: '2147483000' });
       host.attachShadow({ mode: 'open' });
       swallowEvents(host);

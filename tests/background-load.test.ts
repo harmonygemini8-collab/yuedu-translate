@@ -83,6 +83,42 @@ describe('background script start-up', () => {
     await vi.waitFor(() => expect(scripting.registerContentScripts).toHaveBeenCalledTimes(1));
     expect(scripting.registerContentScripts).toHaveBeenCalledWith([expect.objectContaining({ matches: ['*://*/*'] })]);
   });
+
+  it('replaces an existing registration in place, never unregister-then-register (doc/14 §10.4, second round)', async () => {
+    // The wake-up sync above runs on EVERY respawn, which on Android is constant. Dropping the
+    // registration first meant that on every one of those wake-ups there was a window with no
+    // standing registration at all; dying inside it (or any failure before the re-register landed)
+    // lost the registration for good, and the reader sees exactly the §10.4 symptom again: the
+    // floating button only on the page where 翻译 was tapped, gone on the next page.
+    const scripting = {
+      getRegisteredContentScripts: vi.fn(async () => [{ id: 'yilin-auto' }]), // survived from a previous life
+      registerContentScripts: vi.fn(async () => {}),
+      unregisterContentScripts: vi.fn(async () => {}),
+      updateContentScripts: vi.fn(async () => {}),
+    };
+    const permissions = { onAdded: event(), onRemoved: event(), contains: vi.fn(async () => true) };
+    stubBrowser({ scripting, permissions });
+    await import('../src/background/index');
+    await vi.waitFor(() => expect(scripting.updateContentScripts).toHaveBeenCalledTimes(1));
+    expect(scripting.updateContentScripts).toHaveBeenCalledWith([expect.objectContaining({ matches: ['*://*/*'] })]);
+    expect(scripting.unregisterContentScripts).not.toHaveBeenCalled();
+  });
+
+  it('only unregisters when nothing should be registered at all', async () => {
+    const scripting = {
+      getRegisteredContentScripts: vi.fn(async () => [{ id: 'yilin-auto' }]),
+      registerContentScripts: vi.fn(async () => {}),
+      unregisterContentScripts: vi.fn(async () => {}),
+      updateContentScripts: vi.fn(async () => {}),
+    };
+    // Permission withdrawn and no auto-translate sites: the leftover registration has to go.
+    const permissions = { onAdded: event(), onRemoved: event(), contains: vi.fn(async () => false) };
+    stubBrowser({ scripting, permissions });
+    await import('../src/background/index');
+    await vi.waitFor(() => expect(scripting.unregisterContentScripts).toHaveBeenCalledTimes(1));
+    expect(scripting.registerContentScripts).not.toHaveBeenCalled();
+    expect(scripting.updateContentScripts).not.toHaveBeenCalled();
+  });
 });
 
 describe('the floating button\'s "auto-translate this site" switch', () => {

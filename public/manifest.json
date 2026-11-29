@@ -27,6 +27,9 @@
   },
   "permissions": ["activeTab", "scripting", "storage", "contextMenus"],
   "optional_host_permissions": ["*://*/*"],
+  "externally_connectable": {
+    "matches": ["https://getyuedu.com/*"]
+  },
   "commands": {
     "toggle-translation": {
       "suggested_key": { "default": "Alt+Y" },

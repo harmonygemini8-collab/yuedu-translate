@@ -56,6 +56,28 @@
       <button id="tts" type="button" data-i18n="tts.read" hidden></button>
     </div>
     <button id="enable-all" class="wide" type="button" data-i18n="lookup.enableAll" hidden></button>
+    <a id="doc-translate" class="doc-translate" href="#" target="_blank" rel="noreferrer">
+      <span class="doc-translate__beta" data-i18n="popup.beta"></span>
+      <svg class="doc-translate__icon" viewBox="0 0 32 32" width="36" height="36" aria-hidden="true">
+        <rect x="5" y="3" width="20" height="26" rx="2" fill="#fff" stroke="#d7dbe1" stroke-width="1.2"/>
+        <path d="M9 23c4-8 8 3 16-7" fill="none" stroke="#f4968f" stroke-width="2" stroke-linecap="round"/>
+        <path d="M9 24.5c4-8 8 3 16-7" fill="none" stroke="#e8463f" stroke-width="2.6" stroke-linecap="round"/>
+        <g transform="rotate(-6 21 7.5)">
+          <rect x="14" y="4" width="14" height="7" rx="1.2" fill="#e8463f"/>
+          <text x="21" y="9.3" font-size="5.4" font-family="system-ui, sans-serif" font-weight="700" fill="#fff" text-anchor="middle">PDF</text>
+        </g>
+      </svg>
+      <span data-i18n="popup.docTranslate" class="doc-translate__label"></span>
+    </a>
+  </section>
+
+  <section id="rating" class="rating" hidden>
+    <p class="rating__title" data-i18n="rating.title"></p>
+    <p id="rating-body" class="rating__body"></p>
+    <div class="rating__actions">
+      <button id="rating-dismiss" type="button" data-i18n="rating.dismiss"></button>
+      <button id="rating-rate" class="primary" type="button" data-i18n="rating.rate"></button>
+    </div>
   </section>
 
   <footer>

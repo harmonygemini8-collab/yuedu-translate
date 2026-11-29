@@ -6,7 +6,7 @@ import { createTranslator } from '../src/shared/i18n';
 
 const zh = createTranslator('zh-CN');
 const settings = { ...DEFAULT_SETTINGS, uiLang: 'zh-CN' as const };
-const idle: FloatingState = { status: 'idle', translated: 0, speaking: false, displayMode: 'bilingual', autoTranslateHere: false };
+const idle: FloatingState = { status: 'idle', translated: 0, speaking: false, displayMode: 'bilingual', autoTranslateHere: false, liveSubtitles: 'hidden' };
 
 function mount(top?: number | null) {
   const actions: FloatingActions = {
@@ -15,6 +15,9 @@ function mount(top?: number | null) {
     toggleMode: vi.fn(),
     toggleSelectionLookup: vi.fn(),
     toggleAutoTranslateSite: vi.fn(),
+    toggleLiveSubtitles: vi.fn(),
+    openDocTranslate: vi.fn(),
+    setEngine: vi.fn(),
   };
   const saveTop = vi.fn();
   const api = createFloatingButton(document, { settings, actions, top, saveTop });
@@ -92,11 +95,14 @@ describe('floating button', () => {
     q<HTMLButtonElement>('.gear').click();
     expect(q<HTMLElement>('.panel').hidden).toBe(false);
 
-    const [read, mode, lookup, autoSite, hide] = q<HTMLElement>('.panel').querySelectorAll<HTMLButtonElement>('.row');
+    const [read, mode, lookup, autoSite, liveSubtitles, , docTranslate, hide] = q<HTMLElement>('.panel-main').querySelectorAll<HTMLButtonElement>('.row');
     expect(read!.textContent).toBe(zh('tts.read'));
     expect(mode!.textContent).toBe(zh('display.translation'));
     expect(lookup!.textContent).toBe(zh('section.selection'));
     expect(autoSite!.textContent).toBe(zh('float.autoSite'));
+    // Hidden unless the page has a live stream to caption, which is almost every page.
+    expect(liveSubtitles!.hidden).toBe(true);
+    expect(docTranslate!.textContent).toBe(zh('float.docTranslate') + zh('popup.beta'));
     expect(hide!.textContent).toBe(zh('float.hide'));
 
     read!.click();
@@ -115,11 +121,26 @@ describe('floating button', () => {
     expect(actions.toggleAutoTranslateSite).toHaveBeenCalledTimes(1);
   });
 
+  it('opens the panel beside the ball instead of pushing it down the column', () => {
+    // The panel used to be a flex child stacked above the ball in the same `flex-direction: column`
+    // box, so opening it (or switching to the engine-picker screen, a different height) pushed the
+    // ball -- and the reader's thumb, mid-drag on a touch screen -- down by the panel's own height.
+    // `position: absolute` is what takes it out of that flow; jsdom doesn't lay out CSS, so the only
+    // thing a test can pin is that the rule says so, not a measured pixel position.
+    const { q } = mount();
+    const style = q<HTMLStyleElement>('style').textContent!;
+    expect(style).toMatch(/\.panel\s*\{[^}]*position:\s*absolute/);
+    // Opening to the left (right: 100%) in LTR, mirrored to the right in RTL -- toward the middle
+    // of the page, away from the screen edge the ball hugs, where it has somewhere to open into.
+    expect(style).toMatch(/\.panel\s*\{[^}]*right:\s*100%/);
+    expect(style).toMatch(/\.fab\[dir="rtl"\]\s*\.panel\s*\{[^}]*left:\s*100%/);
+  });
+
   it('shows the read-aloud, selection-lookup and auto-site rows as switches reflecting the current state', () => {
     const { api, q } = mount();
-    api.update({ status: 'done', translated: 3, speaking: true, displayMode: 'translation', autoTranslateHere: true });
+    api.update({ status: 'done', translated: 3, speaking: true, displayMode: 'translation', autoTranslateHere: true, liveSubtitles: 'hidden' });
     q<HTMLButtonElement>('.gear').click();
-    const [read, mode, lookup, autoSite] = q<HTMLElement>('.panel').querySelectorAll<HTMLButtonElement>('.row');
+    const [read, mode, lookup, autoSite] = q<HTMLElement>('.panel-main').querySelectorAll<HTMLButtonElement>('.row');
     expect(read!.getAttribute('aria-checked')).toBe('true');
     expect(mode!.getAttribute('aria-checked')).toBe('true');
     // The default settings start with selection lookup on.
@@ -130,7 +151,7 @@ describe('floating button', () => {
   it('does not offer reading before anything is translated', () => {
     const { q } = mount();
     q<HTMLButtonElement>('.gear').click();
-    const [read] = q<HTMLElement>('.panel').querySelectorAll<HTMLButtonElement>('.row');
+    const [read] = q<HTMLElement>('.panel-main').querySelectorAll<HTMLButtonElement>('.row');
     expect(read!.hidden).toBe(true);
     // Same reasoning for the shortcut under the gear: nothing to read yet, so it stays out of the way.
     expect(q<HTMLButtonElement>('.quick-read').hidden).toBe(true);
@@ -154,7 +175,7 @@ describe('floating button', () => {
   it('can be hidden for the page', () => {
     const { q } = mount();
     q<HTMLButtonElement>('.gear').click();
-    const rows = q<HTMLElement>('.panel').querySelectorAll<HTMLButtonElement>('.row');
+    const rows = q<HTMLElement>('.panel-main').querySelectorAll<HTMLButtonElement>('.row');
     const hide = rows[rows.length - 1]!;
     expect(hide.textContent).toBe(zh('float.hide'));
     hide.click();
@@ -171,6 +192,57 @@ describe('floating button', () => {
     const { api } = mount();
     api.dispose();
     expect(document.getElementById('yilin-floating')).toBeNull();
+  });
+
+  describe('engine picker (2026-11-19)', () => {
+    it('the main-screen row shows the current engine and drills into a grouped list, not an inline accordion', () => {
+      const { q } = mount();
+      q<HTMLButtonElement>('.gear').click();
+      const [, , , , , engineNav] = q<HTMLElement>('.panel-main').querySelectorAll<HTMLButtonElement>('.row');
+      expect(engineNav!.textContent).toBe(zh('float.engine') + zh(`engine.${settings.engine}`));
+      expect(q<HTMLElement>('.panel-engines').hidden).toBe(true);
+
+      engineNav!.click();
+      expect(q<HTMLElement>('.panel-main').hidden).toBe(true);
+      expect(q<HTMLElement>('.panel-engines').hidden).toBe(false);
+      // Grouped the same way fillEngineSelect() (src/shared/api.ts) groups the popup's own select:
+      // free (no sign-in) first, since settings.engine defaults to 'google-free'.
+      const firstHeader = q<HTMLElement>('.panel-engines .group-header');
+      expect(firstHeader.textContent).toBe(zh('tier.free'));
+    });
+
+    it('picking an engine saves it, returns to the main screen, and checks the new choice', () => {
+      const { q, actions } = mount();
+      q<HTMLButtonElement>('.gear').click();
+      q<HTMLElement>('.panel-main').querySelectorAll<HTMLButtonElement>('.row')[5]!.click(); // engineNav
+      const deepseek = [...q<HTMLElement>('.panel-engines').querySelectorAll<HTMLButtonElement>('.engine-row')]
+        .find((r) => r.textContent === zh('engine.deepseek'))!;
+      deepseek.click();
+      expect(actions.setEngine).toHaveBeenCalledWith('deepseek');
+      expect(q<HTMLElement>('.panel-main').hidden).toBe(false);
+      expect(q<HTMLElement>('.panel-engines').hidden).toBe(true);
+    });
+
+    it('marks the currently selected engine with aria-checked, no other row', () => {
+      const { q } = mount();
+      q<HTMLButtonElement>('.gear').click();
+      q<HTMLElement>('.panel-main').querySelectorAll<HTMLButtonElement>('.row')[5]!.click();
+      const rows = [...q<HTMLElement>('.panel-engines').querySelectorAll<HTMLButtonElement>('.engine-row')];
+      const checked = rows.filter((r) => r.getAttribute('aria-checked') === 'true');
+      expect(checked).toHaveLength(1);
+      expect(checked[0]!.textContent).toBe(zh(`engine.${settings.engine}`));
+    });
+
+    it('closing the gear panel and reopening it lands back on the main screen, not stuck on the engine list', () => {
+      const { q } = mount();
+      q<HTMLButtonElement>('.gear').click();
+      q<HTMLElement>('.panel-main').querySelectorAll<HTMLButtonElement>('.row')[5]!.click();
+      expect(q<HTMLElement>('.panel-engines').hidden).toBe(false);
+      q<HTMLButtonElement>('.gear').click(); // close
+      q<HTMLButtonElement>('.gear').click(); // reopen
+      expect(q<HTMLElement>('.panel-main').hidden).toBe(false);
+      expect(q<HTMLElement>('.panel-engines').hidden).toBe(true);
+    });
   });
 });
 

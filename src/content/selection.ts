@@ -12,6 +12,7 @@
 import { RTL_LANGUAGES, createTranslator, resolveUiLang, type MessageKey, type Translator } from '../shared/i18n';
 import { MAX_LOOKUP_CHARS, MAX_LOOKUP_CONTEXT_CHARS, type LookupEntry } from '../shared/messages';
 import type { Settings, TargetLang } from '../shared/settings';
+import { UI_HOST_ATTR } from './extractor';
 
 const HOST_ID = 'yilin-selection';
 const EDITABLE = 'input, textarea, [contenteditable=""], [contenteditable="true"]';
@@ -117,7 +118,9 @@ export function createSelectionLookup(doc: Document, deps: SelectionDeps) {
 
   const host = doc.createElement('div');
   host.id = HOST_ID;
-  host.setAttribute('data-yilin', 'selection');
+  // Not `data-yilin` -- see floating.ts's own comment on the same line; removeAllTranslations()
+  // would otherwise delete this host on every restore()/stop().
+  host.setAttribute(UI_HOST_ATTR, 'selection');
   const shadow = host.attachShadow({ mode: 'open' });
   const style = doc.createElement('style');
   style.textContent = STYLE;

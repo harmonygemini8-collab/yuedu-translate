@@ -142,9 +142,85 @@ function vttCues(body: string): Cue[] {
   return cues;
 }
 
+/**
+ * Sentence-ending punctuation, with any closing quote or bracket, that a new sentence follows: the
+ * end of the text, or a space and then a capital or a CJK character. "Dept. of Labor" fails the
+ * test on the lower-case "of", which is most of what tells a full stop from an abbreviation's dot.
+ */
+const PARAGRAPH_STOP = /[.!?。！？…]+["'”’»)\]】」』]*(?=\s+["'“‘([【「『]*[A-Z぀-ヿ一-鿿]|\s*$)/g;
+
+/**
+ * A cue is only treated as a paragraph when it is BOTH held this long and this wordy. Either test
+ * alone catches ordinary subtitles: a line can sit on screen for twelve seconds over a silence, and
+ * a wordy one can go by in two. Both together is the shape only a rolled-up paragraph has.
+ */
+const LONG_CUE_MS = 10_000;
+const LONG_CUE_CHARS = 80;
+/** Shorter than this, a piece is an abbreviation's full stop ("U.S."), not a sentence of its own. */
+const MIN_SENTENCE_CHARS = 12;
+
+/** Splits on sentence ends, keeping the text exactly as written and never cutting off a scrap. */
+function sentencesOf(text: string): string[] {
+  const ends: number[] = [];
+  let at = 0;
+  for (let match = PARAGRAPH_STOP.exec(text); match; match = PARAGRAPH_STOP.exec(text)) {
+    const end = match.index + match[0].length;
+    // A boundary that would leave too little behind it is inside a word like "U.S.", not after one.
+    if (end - at >= MIN_SENTENCE_CHARS) {
+      ends.push(end);
+      at = end;
+    }
+  }
+  PARAGRAPH_STOP.lastIndex = 0;
+  // Nor may the last sentence be left as a scrap; it stays with the one before it.
+  if (ends.length > 0 && text.length - ends[ends.length - 1]! < MIN_SENTENCE_CHARS) ends.pop();
+  const out: string[] = [];
+  let from = 0;
+  for (const end of ends) {
+    out.push(text.slice(from, end).trim());
+    from = end;
+  }
+  const tail = text.slice(from).trim();
+  if (tail) out.push(tail);
+  return out.filter(Boolean);
+}
+
+/**
+ * Broadcast roll-up captions converted to WebVTT carry a whole paragraph in one cue and hold it for
+ * the half minute it takes to say it, so its last sentence is on screen long before anyone has said
+ * it — captions running ahead of the picture, with no way to tell from the times alone. Such a cue
+ * is split into its sentences, each given the share of the cue's span its length earns, which puts
+ * every sentence back over the words it belongs to. Total timing is unchanged, and a normally
+ * authored file — short cues, one caption each — comes through untouched.
+ *
+ * Sentence splitting is never exact: an abbreviation this does not expect would break a caption at
+ * an odd place. That is the failure worth having, because it still shows the right words in the
+ * right order at roughly the right time, while not splitting shows a sentence half a minute early.
+ */
+function splitLongCues(cues: Cue[]): Cue[] {
+  const out: Cue[] = [];
+  for (const cue of cues) {
+    const span = cue.end - cue.start;
+    const paragraph = span >= LONG_CUE_MS && cue.text.length >= LONG_CUE_CHARS;
+    const parts = paragraph ? sentencesOf(cue.text) : [];
+    if (parts.length < 2) {
+      out.push(cue);
+      continue;
+    }
+    const total = parts.reduce((sum, part) => sum + part.length, 0);
+    let at = cue.start;
+    for (const part of parts) {
+      const end = Math.min(cue.end, at + (span * part.length) / total);
+      out.push({ start: at, end, text: part });
+      at = end;
+    }
+  }
+  return out;
+}
+
 /** Cues of one caption file, or none when the body is not one we understand. */
 export function parseTimedText(body: string, kind: string): Cue[] {
-  if (kind === 'vtt' || /^﻿?WEBVTT/.test(body)) return vttCues(body);
+  if (kind === 'vtt' || /^﻿?WEBVTT/.test(body)) return splitLongCues(vttCues(body));
   let events: unknown;
   try {
     events = (JSON.parse(body) as { events?: unknown }).events;

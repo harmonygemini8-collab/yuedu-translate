@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { extractSegments, fingerprint, insertionPoint, segmentCode, segmentText, shouldTranslate } from '../src/content/extractor';
+import { UI_HOST_ATTR, extractSegments, fingerprint, insertionPoint, segmentCode, segmentText, shouldTranslate } from '../src/content/extractor';
 
 const texts = () => extractSegments(document.body, 'zh-CN').map((s) => s.text);
 
@@ -256,6 +256,45 @@ describe('extractSegments', () => {
   it('ignores translation nodes inserted by the extension', () => {
     document.body.innerHTML = '<p>Original <span data-yilin="translation">译文</span></p>';
     expect(segmentText(document.querySelector('p')!)).toBe('Original');
+  });
+
+  it('extracts text from open shadow roots (Web Components, e.g. MSN)', () => {
+    // Pages like MSN render their entire article body inside shadow DOM, so a plain
+    // querySelectorAll('*') on document.body finds no translatable nodes. The fix
+    // descends into every open shadow root and collects segments from each one.
+    document.body.innerHTML = '<div id="host"></div>';
+    const host = document.getElementById('host')!;
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = '<p>Outlook users are urged to update their software now.</p><p>已是中文，不用翻。</p>';
+    expect(texts()).toEqual(['Outlook users are urged to update their software now.']);
+  });
+
+  it('extracts from nested shadow roots', () => {
+    document.body.innerHTML = '<div id="outer"></div>';
+    const outer = document.getElementById('outer')!;
+    const outerSr = outer.attachShadow({ mode: 'open' });
+    outerSr.innerHTML = '<div id="inner"></div>';
+    const inner = outerSr.getElementById('inner')!;
+    const innerSr = inner.attachShadow({ mode: 'open' });
+    innerSr.innerHTML = '<p>Deep shadow paragraph for translation.</p>';
+    expect(texts()).toEqual(['Deep shadow paragraph for translation.']);
+  });
+
+  /**
+   * Real bug (2026-11-19): nothing excluded our own shadow-DOM widgets (the floating button, the
+   * selection-lookup bubble, etc.) from this same shadow-root walk, so a mutation-observer re-scan
+   * that happened to run after one of them mounted would translate its own button labels like any
+   * other page text -- most reliably reproduced with a slow, per-segment engine (hunyuan-mt) whose
+   * run was still active when the widget appeared. `UI_HOST_ATTR` is what each of them now carries
+   * on its host element specifically to opt out of this walk.
+   */
+  it('does not descend into a shadow root belonging to one of our own widgets', () => {
+    document.body.innerHTML = '<div id="host"></div>';
+    const host = document.getElementById('host')!;
+    host.setAttribute(UI_HOST_ATTR, 'floating');
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = '<p>Translate</p><button>Read aloud</button>';
+    expect(texts()).toEqual([]);
   });
 });
 

@@ -15,12 +15,16 @@ Chrome 扩展（Manifest V3）
 ├─ 身份认证与访问控制（邮箱验证码账号 + 运维令牌）
 ├─ 月度预算预留与结算、按服务字符上限、限流
 ├─ 翻译任务与幂等控制（待实现）
-└─ 供应商适配层：Microsoft / Google Cloud Translation / OpenAI
+├─ 供应商适配层：Microsoft / Google Cloud Translation / OpenAI
+└─ 开发中的实时 ASR 适配层：Qwen Audio Streaming（不进入公开版）
                 │
                 ▼
 免费档：Microsoft Translator F0 ｜ 付费档：Google Cloud Translation、OpenAI
 （谷歌免费接口由扩展 Service Worker 直连，不经过服务器）
 ```
+
+无字幕直播单独走 `tabCapture → 阅渡 API → Qwen ASR WebSocket`，供应商 Key 不进入扩展。
+CC 字幕翻译和语音识别翻译的权限、成本与延迟不同，不能用一个“视频翻译”开关代替。
 
 平台供应商密钥只存在服务端，扩展不持有。翻译服务方案与费用规则见 [11 翻译服务与费用控制](./11-translation-services.md)。
 
@@ -45,7 +49,8 @@ src/
 ├─ background/    Service Worker：消息路由、翻译服务适配、右键菜单、快捷键
 ├─ content/       extractor（正文识别）、renderer（译文渲染）、
 │                 controller（会话状态、可视区域调度、批量提交、动态内容）、
-│                 subtitles（视频字幕：字幕轨与播放器自绘字幕，叠加双语）
+│                 subtitles（视频字幕：字幕轨与播放器自绘字幕，叠加双语）、
+│                 live-audio（开发验证：tabCapture、PCM、Qwen ASR）
 ├─ popup/         弹窗（账号栏 + 翻译控制；登录按钮直接跳官网 /login）
 └─ options/       设置页（侧边栏导航：基本设置 / 翻译样式 / 站点管理 / 账号 / 关于）
 
@@ -53,7 +58,8 @@ server/
 ├─ app.ts         路由、鉴权、校验、限流、错误映射、仅元数据日志
 ├─ usage.ts       月度预算账本（预留 → 结算，按月清零，JSON 持久化）
 ├─ providers/     microsoft.ts（Translator v3 F0）、siliconflow.ts（免费开源模型，OpenAI 兼容接口）、
-│                 google.ts（Cloud Translation v2）、openai.ts（Responses API）
+│                 google.ts（Cloud Translation v2）、openai.ts（Responses API）、
+│                 qwen-asr.ts（开发验证：Qwen Audio Streaming WebSocket）
 ├─ config.ts      环境变量配置
 └─ index.ts       启动入口（读取 server/.env）
 ```

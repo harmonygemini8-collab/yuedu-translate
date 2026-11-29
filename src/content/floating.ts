@@ -8,8 +8,10 @@
  */
 
 import { RTL_LANGUAGES, createTranslator, resolveUiLang, type Translator } from '../shared/i18n';
-import type { DisplayMode, Settings } from '../shared/settings';
+import { ENGINE_OPTIONS, ENGINE_TIERS, type DisplayMode, type EngineChoice, type Settings } from '../shared/settings';
+import { groupOf, hasBackend, needsBackend, IS_PUBLIC } from '../shared/api';
 import { brandIcon } from './subtitle-panel';
+import { UI_HOST_ATTR } from './extractor';
 
 export interface FloatingState {
   status: 'idle' | 'translating' | 'done' | 'stopped';
@@ -19,6 +21,11 @@ export interface FloatingState {
   displayMode: DisplayMode;
   /** Whether this site is on the auto-translate list right now. */
   autoTranslateHere: boolean;
+  /**
+   * Live subtitles for a stream with no caption track (doc/29 §4.8). 'hidden' where there is no
+   * live video to caption, which is almost every page -- the row only appears where it can act.
+   */
+  liveSubtitles: 'hidden' | 'off' | 'on';
 }
 
 export interface FloatingActions {
@@ -28,6 +35,15 @@ export interface FloatingActions {
   toggleMode(): void;
   toggleSelectionLookup(): void;
   toggleAutoTranslateSite(): void;
+  /** Starts or stops recognizing the live stream's audio. Never starts on its own: recognition
+   *  costs real money per minute, so a page the viewer is only passing through must not spend it. */
+  toggleLiveSubtitles(): void;
+  /** Opens the website's document (PDF) translation page in a new tab — the extension has no in-page upload of its own. */
+  openDocTranslate(): void;
+  /** Switches the translation engine (doc/04 §4.3's gear panel, extended 2026-11-19). Re-translates
+   *  whatever is currently on screen the same way changing it in the popup/options page already does
+   *  (`TranslationController.updateSettings`'s own outdated-engine check) -- nothing special here. */
+  setEngine(choice: EngineChoice): void;
 }
 
 export interface FloatingDeps {
@@ -90,6 +106,40 @@ function checkIcon(doc: Document, size = 11): SVGSVGElement {
   return svg;
 }
 
+/** A PDF page, for the document-translation shortcut — same mark as the popup's own doc-translate link. */
+/** A simplified version of the popup's doc-translate card icon (white page + red "PDF" tag),
+ *  without that icon's ribbon swoosh — too fine a detail to read at this row's ~15px size. Colored,
+ *  not a stroked outline, since a plain white line reads as a generic document on this dark menu
+ *  (reported 2026-11-04: looked nothing like a PDF). Original shapes, not Adobe Acrobat's own
+ *  trademarked icon (reported 2026-11-04 that an earlier draft looked too close to it). */
+function pdfIcon(doc: Document, size = 16): SVGSVGElement {
+  const svg = doc.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 32 32');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('aria-hidden', 'true');
+  const page = doc.createElementNS(SVG_NS, 'rect');
+  page.setAttribute('x', '5');
+  page.setAttribute('y', '3');
+  page.setAttribute('width', '20');
+  page.setAttribute('height', '26');
+  page.setAttribute('rx', '2');
+  page.setAttribute('fill', '#fff');
+  svg.append(page);
+  const tag = doc.createElementNS(SVG_NS, 'g');
+  tag.setAttribute('transform', 'rotate(-6 21 7.5)');
+  const tagRect = doc.createElementNS(SVG_NS, 'rect');
+  tagRect.setAttribute('x', '14');
+  tagRect.setAttribute('y', '4');
+  tagRect.setAttribute('width', '14');
+  tagRect.setAttribute('height', '7');
+  tagRect.setAttribute('rx', '1.2');
+  tagRect.setAttribute('fill', '#e8463f');
+  tag.append(tagRect);
+  svg.append(tag);
+  return svg;
+}
+
 /** A speaker, for the read-aloud shortcut; a second mark crossing it out while reading (stop). */
 function speakerIcon(doc: Document, speaking: boolean, size = 16): SVGSVGElement {
   const svg = doc.createElementNS(SVG_NS, 'svg');
@@ -127,6 +177,11 @@ const STYLE = `
   font: 14px/1.4 system-ui, "Microsoft YaHei", sans-serif; touch-action: none;
 }
 .fab[dir="rtl"] { right: auto; left: 8px; align-items: flex-start; }
+/* The panel floats beside the ball, not above it in the same column -- it used to be a flex child
+   there, so opening it pushed the ball (and the reader's thumb, mid-drag) down by the panel's own
+   height. Out of flow and pinned to the ball's own top edge, it can grow or switch screens without
+   moving anything else. It opens toward the middle of the page, away from the screen edge the ball
+   hugs, so it has somewhere to open into instead of overflowing off-screen. */
 button { font: inherit; cursor: pointer; border: 0; -webkit-tap-highlight-color: transparent; }
 .ball {
   position: relative; width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center; padding: 0;
@@ -176,16 +231,40 @@ button { font: inherit; cursor: pointer; border: 0; -webkit-tap-highlight-color:
 .quick-read[data-speaking="true"] { background: var(--accent); color: #fff; }
 .quick-read[data-speaking="true"]:hover, .quick-read[data-speaking="true"]:active { background: var(--accent-hover); }
 .panel {
+  position: absolute; top: 0; right: 100%; margin-right: 10px;
   box-sizing: border-box; width: 240px; padding: 6px 0; border-radius: 12px;
-  background: rgba(28, 28, 28, 0.94); color: #fff; box-shadow: 0 8px 28px rgb(0 0 0 / 45%);
+  background: #fff; color: #1f2937; border: 1px solid rgb(0 0 0 / 8%); box-shadow: 0 10px 30px rgb(0 0 0 / 18%);
 }
+.fab[dir="rtl"] .panel { right: auto; left: 100%; margin-right: 0; margin-left: 10px; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; padding: 0 16px; width: 100%; box-sizing: border-box; background: none; color: inherit; text-align: start; }
-.row:hover { background: rgb(255 255 255 / 10%); }
-.switch { position: relative; width: 36px; height: 20px; flex: none; border-radius: 10px; background: rgb(255 255 255 / 30%); }
+.row:hover { background: rgb(0 0 0 / 6%); }
+/* flex: none + nowrap, not min-width: 0 -- the label is the row's fixed caption ("翻译服务") and must
+   never wrap or shrink; a long model name is what has to give, so .row-value is the one that
+   truncates (it already does, with its own ellipsis) while the label keeps its natural width. */
+.row .row-label { display: flex; align-items: center; gap: 8px; flex: none; white-space: nowrap; }
+.row .row-label svg { flex: none; }
+.beta-tag { flex: none; padding: 1px 6px; border-radius: 999px; background: rgb(0 0 0 / 8%); color: rgb(0 0 0 / 65%); font-size: 10.5px; }
+.switch { position: relative; width: 36px; height: 20px; flex: none; border-radius: 10px; background: rgb(0 0 0 / 15%); }
 .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform 0.15s; }
 [aria-checked="true"] > .switch { background: var(--accent); }
 [aria-checked="true"] > .switch::after { transform: translateX(16px); }
 [dir="rtl"] [aria-checked="true"] > .switch::after { transform: translateX(-16px); }
+/* Engine picker: a second screen in the same panel (not an inline accordion -- the full grouped
+   list would push a short phone viewport off-screen if expanded in place), reached from a row
+   showing the current choice and left with a back row at the top of its own list. */
+.row-value { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: end; color: rgb(0 0 0 / 50%); font-size: 13px; }
+.chevron { flex: none; width: 7px; height: 7px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; opacity: 0.55; transform: rotate(-45deg); }
+[dir="rtl"] .chevron { transform: rotate(135deg); }
+.chevron-back { transform: rotate(135deg); margin-inline-end: 10px; }
+[dir="rtl"] .chevron-back { transform: rotate(-45deg); }
+.engine-back { font-weight: 600; }
+.engine-list { max-height: 272px; overflow-y: auto; padding-bottom: 4px; }
+.group-header { padding: 10px 16px 4px; font-size: 11px; color: rgb(0 0 0 / 45%); }
+.engine-row .row-label { flex: 1 1 auto; min-width: 0; }
+.engine-row .row-label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.engine-check { flex: none; width: 16px; height: 16px; display: grid; place-items: center; color: var(--accent); visibility: hidden; }
+.engine-row[aria-checked="true"] { background: rgb(0 0 0 / 5%); }
+.engine-row[aria-checked="true"] .engine-check { visibility: visible; }
 [hidden] { display: none !important; }
 `;
 
@@ -196,12 +275,17 @@ export function createFloatingButton(doc: Document, deps: FloatingDeps) {
   let uiLang = resolveUiLang(settings.uiLang);
   let t: Translator = createTranslator(uiLang);
   let top = clampTop(deps.top ?? DEFAULT_TOP);
-  let state: FloatingState = { status: 'idle', translated: 0, speaking: false, displayMode: settings.displayMode, autoTranslateHere: false };
+  let state: FloatingState = { status: 'idle', translated: 0, speaking: false, displayMode: settings.displayMode, autoTranslateHere: false, liveSubtitles: 'hidden' };
   let open = false;
 
   const host = doc.createElement('div');
   host.id = HOST_ID;
-  host.setAttribute('data-yilin', 'floating');
+  // Not `data-yilin` (2026-11-19 bug): that attribute is what removeAllTranslations() sweeps on
+  // every restore()/stop(), so this host -- a persistent control, not a piece of translated output
+  // -- would be deleted outright every time translation is turned off, never to return without a
+  // page reload. UI_HOST_ATTR gets the SAME exclude-me-from-extraction treatment without that side
+  // effect; see its own doc comment in extractor.ts for how this was actually found.
+  host.setAttribute(UI_HOST_ATTR, 'floating');
   const shadow = host.attachShadow({ mode: 'open' });
   const style = doc.createElement('style');
   style.textContent = STYLE;
@@ -246,9 +330,84 @@ export function createFloatingButton(doc: Document, deps: FloatingDeps) {
   const autoSite = row(() => {
     deps.actions.toggleAutoTranslateSite();
   }, true);
+  const liveSubtitles = row(() => {
+    deps.actions.toggleLiveSubtitles();
+  }, true);
+  const docTranslate = button('row');
+  docTranslate.setAttribute('role', 'menuitem');
+  const docTranslateLabel = el('span', 'row-label');
+  docTranslateLabel.append(pdfIcon(doc, 15), doc.createElement('span'));
+  const docTranslateBeta = el('span', 'beta-tag');
+  docTranslate.append(docTranslateLabel, docTranslateBeta);
+  docTranslate.addEventListener('click', () => {
+    setOpen(false);
+    deps.actions.openDocTranslate();
+  });
   const hide = row(() => dispose(), false);
-  panel.append(read.r, mode.r, lookup.r, autoSite.r, hide.r);
+
+  // Engine picker: drills into a second screen of the same panel rather than expanding in place
+  // (2026-11-19) -- the full grouped list (free / free-account / VIP, ~10 engines) would push a
+  // short phone viewport off-screen if it had to fit inline, on top of everything else in the menu.
+  const engineNav = button('row');
+  engineNav.setAttribute('role', 'menuitem');
+  const engineNavLabel = el('span', 'row-label');
+  const engineNavLabelText = doc.createElement('span');
+  engineNavLabel.append(engineNavLabelText);
+  const engineNavValue = el('span', 'row-value');
+  engineNav.append(engineNavLabel, engineNavValue, el('span', 'chevron'));
+  engineNav.addEventListener('click', () => setView('engines'));
+
+  const engineBack = button('row engine-back');
+  engineBack.setAttribute('role', 'menuitem');
+  const engineBackLabel = doc.createElement('span');
+  engineBack.append(el('span', 'chevron chevron-back'), engineBackLabel);
+  engineBack.addEventListener('click', () => setView('main'));
+
+  interface EngineRow { r: HTMLButtonElement; text: HTMLElement; choice: EngineChoice }
+  const engineList = el('div', 'engine-list');
+  const engineHeaders: { el: HTMLElement; key: ReturnType<typeof groupOf> }[] = [];
+  const engineRows: EngineRow[] = [];
+  {
+    let lastGroup = '';
+    for (const value of Object.keys(ENGINE_OPTIONS) as EngineChoice[]) {
+      // Same exclusion fillEngineSelect() (src/shared/api.ts) already applies: a public build with
+      // no backend configured offers only the one engine that needs none (free Google).
+      if (IS_PUBLIC && needsBackend(value) && !hasBackend()) continue;
+      const key = groupOf(value);
+      if (key !== lastGroup) {
+        const header = el('div', 'group-header');
+        engineList.append(header);
+        engineHeaders.push({ el: header, key });
+        lastGroup = key;
+      }
+      const r = button('row engine-row');
+      r.setAttribute('role', 'menuitemradio');
+      const label = el('span', 'row-label');
+      const text = doc.createElement('span');
+      label.append(text);
+      const mark = el('span', 'engine-check');
+      mark.append(checkIcon(doc, 11));
+      r.append(label, mark);
+      r.addEventListener('click', () => {
+        deps.actions.setEngine(value);
+        setView('main');
+      });
+      engineList.append(r);
+      engineRows.push({ r, text, choice: value });
+    }
+  }
+  const panelMain = el('div', 'panel-view panel-main');
+  const panelEngines = el('div', 'panel-view panel-engines');
+  panelMain.append(read.r, mode.r, lookup.r, autoSite.r, liveSubtitles.r, engineNav, docTranslate, hide.r);
+  panelEngines.append(engineBack, engineList);
+  panel.append(panelMain, panelEngines);
   panel.hidden = true;
+
+  function setView(next: 'main' | 'engines') {
+    panelMain.hidden = next !== 'main';
+    panelEngines.hidden = next !== 'engines';
+  }
+  setView('main');
 
   const ball = button('ball');
   ball.append(brandIcon(doc, 26));
@@ -262,7 +421,7 @@ export function createFloatingButton(doc: Document, deps: FloatingDeps) {
   const quickRead = button('quick-read');
   const tools = el('div', 'tools');
   tools.append(gear, quickRead);
-  fab.append(panel, ball, tools);
+  fab.append(ball, tools, panel);
   shadow.append(style, fab);
 
   // On a mouse the gear only appears on hover; on a touch screen there is no hover, so it must
@@ -275,6 +434,8 @@ export function createFloatingButton(doc: Document, deps: FloatingDeps) {
 
   function setOpen(next: boolean) {
     open = next;
+    // Always reopens on the main screen, never stuck mid-drill-down from last time.
+    if (!next) setView('main');
     render();
   }
 
@@ -305,7 +466,20 @@ export function createFloatingButton(doc: Document, deps: FloatingDeps) {
     lookup.r.setAttribute('aria-checked', String(settings.selectionLookup));
     autoSite.label.textContent = t('float.autoSite');
     autoSite.r.setAttribute('aria-checked', String(state.autoTranslateHere));
+    liveSubtitles.r.hidden = state.liveSubtitles === 'hidden';
+    liveSubtitles.label.textContent = t('float.liveSubtitles');
+    liveSubtitles.r.setAttribute('aria-checked', String(state.liveSubtitles === 'on'));
+    (docTranslateLabel.lastElementChild as HTMLSpanElement).textContent = t('float.docTranslate');
+    docTranslateBeta.textContent = t('popup.beta');
     hide.label.textContent = t('float.hide');
+    engineNavLabelText.textContent = t('float.engine');
+    engineNavValue.textContent = t(`engine.${settings.engine}`);
+    engineBackLabel.textContent = t('float.engine');
+    for (const h of engineHeaders) h.el.textContent = t(`tier.${h.key}`);
+    for (const er of engineRows) {
+      er.text.textContent = t(`engine.${er.choice}`);
+      er.r.setAttribute('aria-checked', String(er.choice === settings.engine));
+    }
   }
 
   // Dragging moves the button up and down along the edge so it can be put out of the way of the page.

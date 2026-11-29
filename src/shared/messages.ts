@@ -23,11 +23,39 @@ export type ErrorCode =
   /** Google OAuth exchange failed (bad code, tokeninfo rejected, etc.). */
   | 'OAUTH_FAILED';
 
-/** Services offered by the platform backend. `azure-tts` reads aloud rather than translates; the others translate. `openai` is the standard model, `openai-premium` the high-quality one. */
-export const ENGINES = ['microsoft', 'qwen-free', 'glm-free', 'hunyuan-mt', 'google', 'openai', 'openai-premium', 'azure-tts'] as const;
+/**
+ * Payment errors (doc/27 §15.1), answered by `/v1/billing/*` to the extension's account page and
+ * the website's billing pages. Kept apart from `ErrorCode`, which is what a translated segment, a
+ * lookup or a read-aloud request can fail with -- none of those can ever fail with these, and
+ * widening that union would make every `pageError.*` lookup pretend they could. Each code has a
+ * `paymentError.<code>` message in every catalog (`src/shared/i18n.ts`); the website reaches the
+ * same wording through `ext:paymentError.<code>`.
+ */
+export const PAYMENT_ERROR_CODES = [
+  'CONSENT_REQUIRED',
+  'ALREADY_SUBSCRIBED',
+  'NOT_APPLICABLE',
+  'BILLING_UNAVAILABLE',
+  'CLAIM_FAILED',
+  /** The account opened a payment dispute and may not buy again until an admin lifts it (doc/27 §13.3). */
+  'ACCOUNT_BLOCKED',
+] as const;
+export type PaymentErrorCode = (typeof PAYMENT_ERROR_CODES)[number];
+export const isPaymentErrorCode = (value: unknown): value is PaymentErrorCode => PAYMENT_ERROR_CODES.includes(value as PaymentErrorCode);
+
+/**
+ * Services offered by the platform backend. `azure-tts` reads aloud rather than translates;
+ * `image`/`image-pro` are the free- and paid-tier image-translation jobs (doc/28 §6.1) -- two ids
+ * for the one feature, not two real services, so its quota can draw from the free daily pool on one
+ * and the Pro standard pool on the other (`ENGINE_RULES` in `server/plans.ts`), the same trick
+ * `azure-tts` already uses to reuse the quota ledger for something that is not a translation choice
+ * either. Never offered in the engine picker -- not in `ENGINE_OPTIONS` (`src/shared/settings.ts`).
+ * The rest translate. `openai` is the standard model, `openai-premium` the high-quality one.
+ */
+export const ENGINES = ['microsoft', 'qwen-free', 'glm-free', 'hunyuan-mt', 'google', 'openai', 'openai-premium', 'qwen-premium', 'deepseek', 'azure-tts', 'image', 'image-pro'] as const;
 export type Engine = (typeof ENGINES)[number];
-/** The engines that translate; `azure-tts` shares the server's quota and logging but takes no translate request. */
-export type TranslateEngine = Exclude<Engine, 'azure-tts'>;
+/** The engines that translate; `azure-tts`/`image`/`image-pro` share the server's quota and logging but take no translate request. */
+export type TranslateEngine = Exclude<Engine, 'azure-tts' | 'image' | 'image-pro'>;
 export const isEngine = (value: unknown): value is Engine => ENGINES.includes(value as Engine);
 
 export interface SegmentInput {

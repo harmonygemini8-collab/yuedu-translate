@@ -92,6 +92,8 @@ export async function lookupViaPlatform(options: {
   targetLang: TargetLang;
   text: string;
   context: string;
+  /** The engine the reader has selected; the server uses it to look up when it can, else its own VIP order (doc/15 §4.6). */
+  engine?: string;
   fetch?: typeof fetch;
 }): Promise<LookupEntry> {
   if (!options.token) throw new PlatformError('UNAUTHENTICATED');
@@ -100,7 +102,7 @@ export async function lookupViaPlatform(options: {
     response = await (options.fetch ?? fetch)(`${options.apiBase}/v1/lookup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${options.token}` },
-      body: JSON.stringify({ targetLang: options.targetLang, text: options.text, context: options.context }),
+      body: JSON.stringify({ targetLang: options.targetLang, text: options.text, context: options.context, engine: options.engine }),
       signal: AbortSignal.timeout(28_000),
     });
   } catch {

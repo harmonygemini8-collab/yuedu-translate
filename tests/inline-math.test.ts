@@ -160,4 +160,12 @@ ${item('Ando and Zhang (2005)', 'Rie Kubota Ando and Tong Zhang. 2005.', 'A fram
       'Journal of Machine Learning Research, 6(Nov):1817–1853.',
     ]);
   });
+
+  it('translates an entry whose authors, title and venue are merged into a single bibblock (real-world ar5iv bug, doc/28, 2026-11-19)', () => {
+    document.body.innerHTML = `<ul class="ltx_biblist"><li class="ltx_bibitem"><span class="ltx_tag ltx_tag_bibitem">[2]</span>
+<span class="ltx_bibblock"> Berriman, A. E. (1956). The Babylonian Quadratic Equation. <em class="ltx_emph ltx_font_italic">The Mathematical Gazette</em>. 40(333): 185–192.</span></li></ul>`;
+    expect(extractSegments(document.body, 'zh-CN', 'page').map((s) => s.text)).toEqual([
+      'Berriman, A. E. (1956). The Babylonian Quadratic Equation. The Mathematical Gazette. 40(333): 185–192.',
+    ]);
+  });
 });

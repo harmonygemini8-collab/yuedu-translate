@@ -12,7 +12,7 @@ import type { Settings } from '../shared/settings';
 import { protectTerms, restoreCode, restoreTerms, termsSurvive } from './protect';
 import { findRepeatedTerms, glossaryFor, lockTerms } from './terms';
 import { glossaryMapFor } from '../shared/glossary';
-import { LINE_ATTR, SEGMENT_ATTR, YILIN_ATTR, extractSegments, fingerprint, normalizeText, segmentCode, segmentMath, segmentText } from './extractor';
+import { LINE_ATTR, SEGMENT_ATTR, YILIN_ATTR, collectShadowRoots, extractSegments, fingerprint, normalizeText, segmentCode, segmentMath, segmentText } from './extractor';
 import { RETRY_ATTR, applyStyle, hasTranslation, removeAllTranslations, removeTranslation, renderTranslation } from './renderer';
 
 export type Translate = (segments: SegmentInput[], targetLang: Settings['targetLang']) => Promise<SegmentResult[]>;
@@ -58,6 +58,20 @@ export interface ControllerOptions {
 /** How far beyond the viewport a paragraph is translated ahead of the reader (doc/12 §7.1). */
 export const VIEWPORT_MARGIN_PX = 1500;
 
+/**
+ * `attributes`: a popover or accordion panel is often pre-rendered and only toggles a class or
+ * style to show itself, with no childList/characterData change at all — without this, such content
+ * is never (re)scanned once it appears (seen on a listing site's hover-preview card). The same
+ * options are used for the document and for every shadow root (`watchShadowRoots`).
+ */
+const MUTATION_OPTIONS: MutationObserverInit = {
+  childList: true,
+  subtree: true,
+  characterData: true,
+  attributes: true,
+  attributeFilter: ['class', 'style', 'hidden', 'aria-hidden'],
+};
+
 /** Translate content near the viewport first; jsdom and very old engines translate everything. */
 export const defaultVisibility: VisibilityFactory = (onVisible) => {
   if (typeof IntersectionObserver === 'undefined') {
@@ -90,6 +104,10 @@ export class TranslationController {
   private blocked: PageState['blocked'];
   private visibility: Visibility | undefined;
   private mutations: MutationObserver | undefined;
+  /** Shadow roots already being watched, so each is observed once however often `scan()` runs. */
+  private watchedRoots = new WeakSet<ShadowRoot>();
+  private lastRootWalk = 0;
+  private rootWalkTimer: ReturnType<typeof setTimeout> | undefined;
   private settings: Settings;
   private readonly maxConcurrent: number;
   private readonly flushDelayMs: number;
@@ -141,13 +159,8 @@ export class TranslationController {
     // attributes: a popover or accordion panel is often pre-rendered and only toggles a class or
     // style to show itself, with no childList/characterData change at all — without this, such
     // content is never (re)scanned once it appears (seen on a listing site's hover-preview card).
-    this.mutations.observe(this.doc.body, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-      attributes: true,
-      attributeFilter: ['class', 'style', 'hidden', 'aria-hidden'],
-    });
+    this.mutations.observe(this.doc.body, MUTATION_OPTIONS);
+    this.watchShadowRoots();
     this.scan();
     this.scheduleSweep();
     this.emit();
@@ -208,6 +221,7 @@ export class TranslationController {
     this.inflight = 0;
     clearTimeout(this.flushTimer);
     clearTimeout(this.rescanTimer);
+    clearTimeout(this.rootWalkTimer);
     this.visibility?.disconnect();
     this.visibility = undefined;
     this.mutations?.disconnect();
@@ -219,7 +233,43 @@ export class TranslationController {
     this.sweepTimer = undefined;
   }
 
+  /**
+   * A MutationObserver stops at a shadow boundary: watching `document.body` says nothing about what
+   * happens inside a shadow root, however deep the subtree option goes. Sites that build their feed
+   * out of custom elements therefore changed their content invisibly to us — MSN recycles a card's
+   * DOM as the reader scrolls, swapping in the next story's headline while leaving the element
+   * itself in place, and with no mutation to react to the segment was never re-read. The stale
+   * translation stayed under the new headline, so every card read as someone else's story
+   * (2026-11-29). Each root is observed once; a root that appears later is picked up by the next
+   * scan, which is also when new content inside it would be found.
+   */
+  private watchShadowRoots(): void {
+    if (!this.mutations) return;
+    // Finding the roots means walking every element on the page, and a busy site rescans many
+    // times a second (its own timers, ads and animations all mutate), so this is throttled: a
+    // shadow root that appears in between is picked up within a second, long before anything the
+    // reader scrolls to matters.
+    const now = Date.now();
+    if (now - this.lastRootWalk < 1000) {
+      // Skipping outright would lose the root for good: nothing inside an unobserved root reaches
+      // us, so there would be no later mutation to trigger another walk. An infinite feed appends
+      // its next batch of cards in fresh shadow roots, and those cards would simply never be
+      // translated while the button reported the page finished. So the walk is deferred, not
+      // dropped.
+      clearTimeout(this.rootWalkTimer);
+      this.rootWalkTimer = setTimeout(() => this.active && this.watchShadowRoots(), 1000);
+      return;
+    }
+    this.lastRootWalk = now;
+    for (const root of collectShadowRoots(this.doc.body)) {
+      if (this.watchedRoots.has(root)) continue;
+      this.watchedRoots.add(root);
+      this.mutations.observe(root, MUTATION_OPTIONS);
+    }
+  }
+
   private scan(): void {
+    this.watchShadowRoots();
     for (const [el, s] of this.segments) {
       if (!el.isConnected) {
         this.segments.delete(el);

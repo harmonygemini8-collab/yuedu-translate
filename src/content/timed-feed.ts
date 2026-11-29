@@ -22,8 +22,14 @@ export function timedFeed(video: HTMLVideoElement, cues: Cue[], options: TimedFe
   const active = () => {
     if (options.enabled && !options.enabled()) return [];
     const time = now();
+    // Only the newest caption, not every cue whose span covers this moment. Files converted from
+    // broadcast captions overlap their cues -- each one repeats the growing text -- and showing
+    // them all stacked the same sentence three times over, oldest first.
+    let latest = -Infinity;
+    for (const cue of cues) if (cue.start <= time && time < cue.end && cue.start > latest) latest = cue.start;
     const out: string[] = [];
-    for (const cue of cues) if (cue.start <= time && time < cue.end && !out.includes(cue.text)) out.push(cue.text);
+    // Cues that genuinely start together are two lines of one caption, and both belong on screen.
+    for (const cue of cues) if (cue.start === latest && time < cue.end && !out.includes(cue.text)) out.push(cue.text);
     return out;
   };
   return {

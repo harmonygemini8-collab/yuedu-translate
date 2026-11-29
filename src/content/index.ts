@@ -9,16 +9,23 @@ import {
   type LookupRequest,
   type LookupResponse,
   type SegmentInput,
+  type SegmentResult,
   type CaptionHookRequest,
   type DiagnosticMessage,
   type TranslateBatchRequest,
   type TranslateBatchResponse,
 } from '../shared/messages';
 import { IS_PUBLIC } from '../shared/api';
+import { createTranslator, resolveUiLang } from '../shared/i18n';
+import { FILES_URL } from '../shared/links';
 import { isAutoTranslateSite, isSiteDisabled, loadSettings, pageIsInTargetLanguage, sanitizeSettings, saveSettings, type Settings, type TargetLang } from '../shared/settings';
 import { TranslationController } from './controller';
 import { hasWord, pageOf, saveWord } from '../shared/vocab';
 import { createInputTranslate } from './input-translate';
+import { openAsrSocket } from './asr-socket';
+import { watchForPlaylist } from './hls-discovery';
+import { isLivePlaylist } from './hls-stream';
+import { LiveSubtitles } from './live-subtitles';
 import { createFloatingButton, type FloatingState } from './floating';
 import { ArticleReader } from './tts';
 import { createSelectionLookup } from './selection';
@@ -82,6 +89,35 @@ function init(): YilinInstance {
   let floating: ReturnType<typeof createFloatingButton> | undefined;
   let inputTranslate: ReturnType<typeof createInputTranslate> | undefined;
   let latestSettings: Settings | undefined;
+  let translateLive: ((segments: SegmentInput[], targetLang: TargetLang) => Promise<SegmentResult[]>) | undefined;
+  /**
+   * Live subtitles (doc/29 §4.8). The playlist is whatever the page's own player asked for, so
+   * the row only appears where there is something to caption; recognition costs money by the
+   * minute and never starts on its own.
+   */
+  let livePlaylistUrl: string | undefined;
+  let liveSubtitles: LiveSubtitles | undefined;
+  // Whether the page is playing a broadcast is decided by the playlist, not by the player; see
+  // `isLivePlaylist`, which replaced a `video.duration` check that Bloomberg's own player failed.
+  //
+  // The player being watched, not the first <video> in the document: Bloomberg's page carries a
+  // row of live preview tiles under the main player, and reading the wrong one sent the clock
+  // between -1.9s and 55.9s behind live (doc/29 §4.15). Playing beats paused, then larger wins.
+  const liveVideo = (): HTMLVideoElement | undefined => {
+    let best: HTMLVideoElement | undefined;
+    let bestScore = 0;
+    for (const video of document.querySelectorAll('video')) {
+      const { width, height } = video.getBoundingClientRect();
+      const score = width * height * (video.paused || video.readyState < 2 ? 1 : 1_000);
+      if (score > bestScore) { best = video; bestScore = score; }
+    }
+    return best;
+  };
+  // Developer builds only (doc/29 §4.16): on a real broadcast the captions were not good enough to
+  // put in front of users, so the public build never shows the row or probes for playlists.
+  const liveState = (): 'hidden' | 'off' | 'on' =>
+    IS_PUBLIC || !livePlaylistUrl || !liveVideo() ? 'hidden' : liveSubtitles ? 'on' : 'off';
+
   const FLOATING_TOP_KEY = 'floatingTop';
   const SUBTITLE_OFFSET_KEY = 'subtitleOffset';
 
@@ -91,7 +127,51 @@ function init(): YilinInstance {
     speaking: reader.active,
     displayMode: latestSettings?.displayMode ?? 'bilingual',
     autoTranslateHere: latestSettings ? isAutoTranslateSite(latestSettings, location.hostname) : false,
+    liveSubtitles: liveState(),
   });
+
+  /**
+   * Shows the one-line notice under the captions -- why recognition stopped, or what it needs.
+   * Reasons come from the server, which is where entitlement is decided; the page only explains.
+   */
+  function liveMessage(code: string): string {
+    const t = createTranslator(resolveUiLang(latestSettings?.uiLang ?? 'auto'));
+    if (code === 'PRO_REQUIRED') return t('liveSubtitles.proOnly');
+    return t('liveSubtitles.unavailable');
+  }
+
+  function stopLive(notice?: string): void {
+    liveSubtitles?.stop();
+    liveSubtitles = undefined;
+    // `stop()` clears the overlay, so a reason has to be drawn after it -- and drawn where the
+    // captions were, which is where the viewer is already looking. Clearing and saying nothing
+    // would read as the feature silently breaking.
+    if (notice) subtitles?.showExternalCaption(notice);
+    if (controller) floating?.update(floatingState(controller.getState()));
+  }
+
+  function toggleLive(): void {
+    if (liveSubtitles) return stopLive();
+    const playlist = livePlaylistUrl;
+    if (!playlist) return;
+    const live = new LiveSubtitles(playlist, {
+      video: liveVideo,
+      openAsr: (handlers) => openAsrSocket(handlers),
+      translate: async (text) => {
+        const [result] = await translateLive?.([{ id: 'live-asr', text }], latestSettings?.targetLang ?? 'zh-CN') ?? [];
+        return result?.ok ? result.text : undefined;
+      },
+      show: (source, translation) => subtitles?.showExternalCaption(source, translation),
+      clear: () => subtitles?.clearExternalCaption(),
+      onError: (code) => stopLive(liveMessage(code)),
+      // Printed to the page console while live subtitles are a Pro-only, hand-started feature:
+      // the first real run could not be diagnosed from either end (doc/29 §4.11).
+      report: (line) => console.info(line),
+    });
+    liveSubtitles = live;
+    if (controller) floating?.update(floatingState(controller.getState()));
+    void live.start().catch(() => stopLive(liveMessage('UNAVAILABLE')));
+  }
 
   /** Top frame only; `auto` means touch devices, which have no shortcut, right-click menu or hover. */
   const wantsFloating = (s: Settings) =>
@@ -128,6 +208,7 @@ function init(): YilinInstance {
         toggleRead: () => (reader.active ? reader.stop('floating button') : reader.start()),
         toggleMode: () => void saveSettings({ displayMode: latestSettings?.displayMode === 'translation' ? 'bilingual' : 'translation' }),
         toggleSelectionLookup: () => void saveSettings({ selectionLookup: !latestSettings?.selectionLookup }),
+        setEngine: (choice) => void saveSettings({ engine: choice }),
         // Turning it off never needs a fresh permission prompt, so it can happen right here;
         // turning it on does, and a content script's click is not a gesture Chrome will honour
         // for that, even relayed through the background — so that direction opens the options
@@ -145,14 +226,36 @@ function init(): YilinInstance {
             if (!wasOn && !result?.ok) await runtime.sendMessage({ type: 'OPEN_AUTO_SITE', host }).catch(() => {});
           })();
         },
+        toggleLiveSubtitles: () => toggleLive(),
+        openDocTranslate: () => window.open(FILES_URL, '_blank', 'noopener'),
       },
     });
     if (controller) floating.update(floatingState(controller.getState()));
     diag('floating created', { attached: document.getElementById('yilin-floating') !== null });
   }
 
+  // One count per page, the first time it finishes with something actually translated -- not every
+  // time `status` revisits 'done' as more content loads in on scroll, and not for a page that turned
+  // out to have nothing to translate. The popup decides whether this is enough to offer the store
+  // rating prompt (doc/03 FR-38 §rating); counting lives here because this runs once per page view
+  // regardless of whether the popup was ever open to see it happen.
+  let countedThisPage = false;
+  function countPageIfDone(state: PageState) {
+    if (!isTopFrame || countedThisPage || state.status !== 'done' || state.translated === 0) return;
+    countedThisPage = true;
+    // Read fresh rather than trust `latestSettings`: that is only set once `syncFloating` runs,
+    // which this can race (the first 'done' can arrive before it, on an auto-translate site), and
+    // the number saved here has to be the true current count, not 0 plus one. Two tabs finishing
+    // at the same moment can still both read the same count and overwrite each other's +1 -- a
+    // milestone counter losing the occasional increment is fine; it only ever delays the prompt.
+    void loadSettings()
+      .then((current) => saveSettings({ pagesTranslated: current.pagesTranslated + 1 }))
+      .then((s) => (latestSettings = s));
+  }
+
   function pushState(state: PageState) {
     floating?.update(floatingState(state));
+    countPageIfDone(state);
     if (!alive()) return;
     const message: StateChangedMessage = { type: 'STATE_CHANGED', state: { ...state, speaking: reader.active } };
     // The popup may be closed; nobody listening is fine.
@@ -208,8 +311,19 @@ function init(): YilinInstance {
       if (!response) throw new Error('No response');
       return response.ok ? response.results : segments.map((s) => ({ id: s.id, ok: false as const, error: response.error }));
     };
+    translateLive = translate;
     inputTranslate = createInputTranslate(document, { settings, translate });
     controller = new TranslationController(document, { settings, translate, onState: pushState });
+    // Watch for the playlist the page's own player fetches, which is what makes the live-subtitles
+    // row appear. Watching costs nothing and starts nothing: recognition waits for the viewer.
+    if (!IS_PUBLIC) watchForPlaylist((url) => {
+      if (livePlaylistUrl) return;
+      void isLivePlaylist(url).then((live) => {
+        if (!live || livePlaylistUrl) return;
+        livePlaylistUrl = url;
+        if (controller) floating?.update(floatingState(controller.getState()));
+      });
+    });
     // Subtitles ride along with the page: a video is read through the same translation service
     // and stops when the reader asks for the original back (FR-19). Where the viewer dragged the
     // block is remembered the same way the floating button's position is.

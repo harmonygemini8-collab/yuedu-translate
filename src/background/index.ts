@@ -17,7 +17,7 @@ import {
   type TranslateBatchRequest,
   type TranslateBatchResponse,
 } from '../shared/messages';
-import { API_BASE, effectiveEngine, loadAuthToken, loadCustomKey } from '../shared/api';
+import { API_BASE, effectiveEngine, IS_PUBLIC, loadAuthToken, loadCustomKey } from '../shared/api';
 import { lookupWithCustom, translateWithCustom } from './custom-engine';
 import { ALL_SITES_ORIGINS, autoScriptMatches, isTargetLang, loadSettings, normalizeHost, saveSettings, siteOrigins, type EngineChoice } from '../shared/settings';
 import { createTranslator, resolveUiLang } from '../shared/i18n';
@@ -27,6 +27,7 @@ import { translateCached } from './cache';
 import { idbCache } from '../shared/idb-cache';
 import { VOCAB_KEY, updateVocabBadge } from '../shared/vocab';
 import { PlatformError, lookupViaPlatform, speakViaPlatform, translateViaPlatform } from './platform-provider';
+import { handleSitePing } from './site-ping';
 
 const MENU_ID = 'yilin-toggle';
 
@@ -86,7 +87,9 @@ async function lookup({ text, context, targetLang }: LookupRequest): Promise<Loo
     }
   } else if (isSingleWord(trimmed)) {
     try {
-      return await lookupViaPlatform({ apiBase: API_BASE, token: await loadAuthToken(), targetLang, text: trimmed, context });
+      // The engine the reader picked rides along so the server looks words up with that VIP engine
+      // when it can, and cascades from there (doc/15 §4.6); a free engine is ignored server-side.
+      return await lookupViaPlatform({ apiBase: API_BASE, token: await loadAuthToken(), targetLang, text: trimmed, context, engine: settings.engine });
     } catch (err) {
       // No account, no VIP plan or no backend: fall through to the plain translation below.
       const code = err instanceof PlatformError ? err.code : 'PROVIDER_UNAVAILABLE';
@@ -282,25 +285,38 @@ async function runAutoTranslateSync(): Promise<void> {
   const allSites = await chrome.permissions.contains({ origins: ALL_SITES_ORIGINS });
   const matches = autoScriptMatches(allSites, allowed.filter((site) => site !== null));
   const registered = await chrome.scripting.getRegisteredContentScripts({ ids: [AUTO_SCRIPT_ID] });
-  if (registered.length > 0) {
-    // Another context may have removed it between the read and here.
-    await chrome.scripting.unregisterContentScripts({ ids: [AUTO_SCRIPT_ID] }).catch(() => {});
+  // Nothing should be registered: drop it and stop. This is the ONLY path that unregisters.
+  if (matches.length === 0) {
+    if (registered.length > 0) await chrome.scripting.unregisterContentScripts({ ids: [AUTO_SCRIPT_ID] }).catch(() => {});
+    return;
   }
-  if (matches.length === 0) return;
-  // Same the other way round: if the id somehow survived, replace it rather than fail.
+  // Replace in place -- never unregister-then-register (doc/14 §10.4, second round). This function
+  // runs on EVERY background wake-up, and on Android the background is killed and woken constantly;
+  // unregistering first opened a window, on every single wake, in which the browser had no standing
+  // registration at all. Being killed inside that window (or any failure before the re-register
+  // landed) left the registration gone for good, and the symptom is indistinguishable from the bug
+  // §10.4 already fixed once: the floating button shows up only on the page where "翻译" was tapped,
+  // because that tap injects imperatively, and is missing again on the next page.
   const script = { id: AUTO_SCRIPT_ID, matches, js: ['content.js'], runAt: 'document_idle' as const, allFrames: true };
   // Said out loud, because a failure here is otherwise invisible: the floating button simply
   // never shows up on later pages (seen on Firefox for Android, doc/14 §10.4).
-  await chrome.scripting
-    .registerContentScripts([script])
-    .catch(() => chrome.scripting.updateContentScripts([script]))
+  await (registered.length > 0
+    ? chrome.scripting.updateContentScripts([script]).catch(() => chrome.scripting.registerContentScripts([script]))
+    : chrome.scripting.registerContentScripts([script]).catch(() => chrome.scripting.updateContentScripts([script])))
     .then(() => console.info('[yuedu] content script registered for', matches))
     .catch((err) => console.error('[yuedu] registering the content script failed', matches, err));
 }
 
+// The website's "is the extension installed?" ping (doc/10 ADR-38): the only message accepted from
+// outside the extension. Optional chaining because the stubbed runtimes in tests (and any browser
+// without external messaging) simply have no such event.
+chrome.runtime.onMessageExternal?.addListener(handleSitePing);
+
 chrome.runtime.onInstalled.addListener(async () => {
   // Firefox for Android has no context menus and no keyboard commands; the rest of the extension works without them.
-  if (chrome.contextMenus) chrome.contextMenus.create({ id: MENU_ID, title: await menuTitle(), contexts: ['page', 'selection'] });
+  if (chrome.contextMenus) {
+    chrome.contextMenus.create({ id: MENU_ID, title: await menuTitle(), contexts: ['page', 'selection'] });
+  }
 });
 
 // `onInstalled`/`onStartup` only cover a fresh install and the browser's own startup; they miss

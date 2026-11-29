@@ -8,8 +8,13 @@ import type { SegmentInput, SegmentResult } from '../shared/messages';
 import { looksRefused, looksTranslated } from '../shared/script';
 import { ENGINE_TIERS, engineSupports, type EngineChoice, type TargetLang } from '../shared/settings';
 
-/** The order free engines are tried in: the one that needs no account first. */
-const FREE_ORDER: EngineChoice[] = ['google-free', 'microsoft', 'hunyuan-mt', 'qwen-free', 'glm-free'];
+/**
+ * The order free engines are tried in: the one that needs no account first.
+ * Exported because the admin console's cost page has to tell the operator what actually happens
+ * when a free allowance runs out (it keeps its own copy, kept in sync by a test -- the server
+ * cannot import this file, which uses extensionless imports Node's type stripping rejects).
+ */
+export const FREE_ORDER: EngineChoice[] = ['google-free', 'microsoft', 'hunyuan-mt', 'qwen-free', 'glm-free'];
 const MAX_ATTEMPTS = 3;
 
 type ErrorCode = Extract<SegmentResult, { ok: false }>['error'];

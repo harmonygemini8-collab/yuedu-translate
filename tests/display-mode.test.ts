@@ -46,6 +46,18 @@ describe('display mode', () => {
     expect(document.documentElement.hasAttribute('data-yilin-mode')).toBe(false);
   });
 
+  /** Real bug (2026-11-19): the floating button's host used `data-yilin`, the SAME attribute this
+   *  sweeps, so every restore()/stop() deleted the floating button outright -- see its own comment
+   *  in extractor.ts and floating.ts for the full story. Our own widgets now carry a different
+   *  attribute (`data-yilin-ui`) specifically so this plain `[data-yilin]` sweep leaves them alone. */
+  it('does not remove one of our own widget hosts on restore, unlike a real translation wrapper', () => {
+    const widget = document.createElement('div');
+    widget.setAttribute('data-yilin-ui', 'floating');
+    document.body.append(widget);
+    removeAllTranslations(document);
+    expect(document.body.contains(widget)).toBe(true);
+  });
+
   it('scales the translation by the font setting in translation mode', () => {
     expect(buildStyle({ ...DEFAULT_SETTINGS, fontScale: 1.2 })).toContain('calc(var(--yilin-fs, 1rem) * 1.2)');
   });

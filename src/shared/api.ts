@@ -19,7 +19,7 @@ export const API_TOKEN_KEY = 'apiToken';
 export const hasBackend = () => API_BASE !== '';
 
 /** Engines that go through the Yuedu backend (and therefore need a backend in this build). */
-export const needsBackend = (choice: EngineChoice): choice is TranslateEngine => isEngine(choice);
+export const needsBackend = (choice: EngineChoice): choice is EngineChoice & TranslateEngine => isEngine(choice);
 
 /** The engine actually used: backend engines fall back to free Google in builds without a backend. */
 export const effectiveEngine = (choice: EngineChoice): EngineChoice =>
@@ -47,9 +47,48 @@ export async function loadAuthToken(): Promise<string> {
 
 export interface Account {
   user: { id: string; email: string };
-  plan: { id: 'free' | 'pro_monthly' | 'pro_yearly'; status: string; periodEnd: string | null };
+  plan: {
+    id: 'free' | 'pro_monthly' | 'pro_yearly';
+    status: string;
+    periodEnd: string | null;
+    /**
+     * doc/27 §15.1. A Stripe subscription that has not ended (still true once cancelled -- it runs
+     * to the period end). Optional only because a server older than doc/27 v0.15 does not send it;
+     * missing reads as false, which shows no cancel button rather than a wrong one.
+     */
+    renews?: boolean;
+    /** The subscription was cancelled and stops at the period end. Never true without `renews`. */
+    cancelAtPeriodEnd?: boolean;
+  };
   quotas: Partial<Record<'free_daily' | 'pro_standard' | 'pro_premium', { used: number; limit: number; resetAt: string }>>;
   engines: Partial<Record<Engine, boolean>>;
+}
+
+/**
+ * The five things the account page can say about a plan, and so which single button it offers
+ * (doc/27 §18.2, §27.11):
+ * - `free`: "Upgrade to VIP" (to the website's pricing; nothing is bought inside the extension);
+ * - `yearly`: a one-off year, never renews -- "Buy another year";
+ * - `renewing`: a monthly subscription that will renew -- "Cancel subscription";
+ * - `canceling`: already cancelled, runs to the period end -- no button (cancelling twice would only
+ *   ask Stripe again for nothing);
+ * - `granted`: VIP that nobody paid for (a manual grant to an invited tester) -- no button: nothing
+ *   to cancel, and inviting them to "buy another year" of something they never bought is wrong.
+ *
+ * Yearly and granted both have `renews: false`; they differ in `id`, because a manual grant is
+ * always written as `pro_monthly` (server/plans.ts `grantPro`) and a yearly purchase as
+ * `pro_yearly`. That is a server convention, not a field made for it -- pinned by a server test
+ * (tests/server/billing-cancel-delete.test.ts, "GET /v1/me ... five entitlement states").
+ */
+export type PlanState = 'free' | 'yearly' | 'renewing' | 'canceling' | 'granted';
+
+export function planState(plan: Account['plan']): PlanState {
+  if (plan.id === 'free' || !plan.periodEnd) return 'free';
+  // `status` too: a monthly whose dispute was won comes back as `canceling` without `renews`
+  // (doc/27 §27.7 call 2) -- it ends on that date and will not renew, which is what this says.
+  if (plan.cancelAtPeriodEnd === true || plan.status === 'canceling') return 'canceling';
+  if (plan.renews === true) return 'renewing';
+  return plan.id === 'pro_yearly' ? 'yearly' : 'granted';
 }
 
 type ApiResult<T> = { ok: true; data: T } | { ok: false; error: string };
@@ -106,6 +145,35 @@ export async function deleteAccount(): Promise<ApiResult<void>> {
   return result;
 }
 
+/**
+ * Stops a monthly subscription from renewing (doc/27 §14.4, §15.1): Stripe `cancel_at_period_end`,
+ * VIP lasts to the end of the period. Answers the period end; errors are `NOT_APPLICABLE` (nothing
+ * to cancel), `BILLING_UNAVAILABLE`, `RATE_LIMITED`, `UNAUTHENTICATED` or `NETWORK`.
+ */
+export const cancelSubscription = async () =>
+  call<{ status: 'canceling'; periodEnd: string }>('POST', '/v1/billing/cancel', { body: {}, token: await loadSessionToken() });
+
+/**
+ * One-time handoff to getyuedu.com (doc/15 §5.4): the website keeps its own separate sign-in, so
+ * opening it from the extension without this could land a reader on a stale or signed-out website
+ * account while the extension is signed into a different one -- and a purchase there would open VIP
+ * on the wrong account. Mints a one-time state via the same `POST /v1/auth/link-state` the website's
+ * own "sign in on this device" flow already uses (in reverse: handing the EXTENSION's token to the
+ * site instead of the other way round), and appends it as `?handoff=` for the site to exchange
+ * (`website/src/account.ts` `resolveSiteToken`). Falls back to the plain URL when signed out or on
+ * any network/server error -- the destination still opens, just without the handoff.
+ */
+export async function withHandoff(url: string): Promise<string> {
+  const token = await loadSessionToken();
+  if (!token) return url;
+  const state = crypto.randomUUID();
+  const result = await call<void>('POST', '/v1/auth/link-state', { body: { state, token } });
+  if (!result.ok) return url;
+  const u = new URL(url);
+  u.searchParams.set('handoff', state);
+  return u.toString();
+}
+
 /** VIP engines need a Pro plan; the other backend engines need any account. */
 export const isVipEngine = (choice: EngineChoice) => ENGINE_TIERS[choice] === 'paid';
 
@@ -127,7 +195,7 @@ export interface ServerStatus {
  * needs an account. Showing them all as plain "free" promised something four of the five could
  * not deliver until the reader signed in.
  */
-const groupOf = (value: EngineChoice) =>
+export const groupOf = (value: EngineChoice) =>
   value === 'custom' ? 'own' : ENGINE_TIERS[value] === 'paid' ? 'paid' : needsBackend(value) ? 'freeAccount' : 'free';
 
 /** Fill a <select> with engines grouped by tier, labelled in the UI language. */

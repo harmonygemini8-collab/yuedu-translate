@@ -5,8 +5,12 @@ import { LINE_ATTR, MATH_TOKEN, SEGMENT_ATTR, YILIN_ATTR, insertionPoint } from 
 export const RETRY_ATTR = 'data-yilin-retry';
 /** Marks a paragraph whose translation is on screen; "translation only" collapses the original text of these. */
 const HOST_ATTR = 'data-yilin-host';
+/** On a paragraph whose translation the audit withdrew: do not render one there again. */
+const SKIP_ATTR = 'data-yilin-skip';
 const MODE_ATTR = 'data-yilin-mode';
 const STYLE_ID = 'yilin-translate-style';
+// Cached so translationNode can inject into shadow roots without an getElementById lookup.
+let _latestCss = '';
 
 /** `lang` is the language of the text shown: the target language for translations, the UI language for status text. */
 export type RenderState =
@@ -35,6 +39,16 @@ const ownTranslation = (parent: Element) =>
   ([...parent.children].find((c) => c.getAttribute(YILIN_ATTR) === 'translation') as HTMLElement | undefined) ?? null;
 
 /**
+ * Where each paragraph's translation actually ended up. The node is normally inside the paragraph,
+ * but `rescue()` may move it out of a box that was hiding it, and then no subtree search would find
+ * it again. This map is the authoritative answer; the DOM search below stays as the fallback for
+ * nodes this page load did not place itself.
+ */
+const placed = new WeakMap<Element, HTMLElement>();
+/** The paragraph each translation node belongs to, for the audit that may have to withdraw it. */
+const hostOf = new WeakMap<HTMLElement, Element>();
+
+/**
  * Searches `el`'s own subtree for the translation it previously rendered, without relying on
  * `textHost(el)` landing on the same element it did at creation time. A paragraph whose content
  * reflows — a "show more" toggle appears once the text grows past one line — can shift where
@@ -43,6 +57,8 @@ const ownTranslation = (parent: Element) =>
  * Stops at a nested element that is its own segment (`SEGMENT_ATTR`): its translation is its own.
  */
 function findOwnTranslation(el: Element): HTMLElement | null {
+  const known = placed.get(el);
+  if (known?.isConnected) return known;
   const direct = ownTranslation(el);
   if (direct) return direct;
   for (const child of el.children) {
@@ -60,13 +76,194 @@ function translationNode(el: Element, create: boolean, compact = false): HTMLEle
   const node = el.ownerDocument.createElement('span');
   node.setAttribute(YILIN_ATTR, 'translation');
   node.className = 'yilin-translation';
+
+  // Shadow DOM has style encapsulation: a <style> in document.head does not reach elements
+  // inside a shadow root. Inject a copy into the shadow root on first use.
+  // `instanceof ShadowRoot` is unreliable in MV3 isolated worlds; use duck-typing instead.
+  const root = el.getRootNode();
+  if (root !== el.ownerDocument && _latestCss) {
+    const sr = root as ShadowRoot;
+    if (!sr.querySelector(`#${STYLE_ID}`)) {
+      const styleEl = el.ownerDocument.createElement('style');
+      styleEl.id = STYLE_ID;
+      styleEl.setAttribute(YILIN_ATTR, 'style');
+      styleEl.textContent = _latestCss;
+      sr.append(styleEl);
+    }
+  }
+
   if (compact) textHost(el).append(node);
   else {
     const before = insertionPoint(el);
     if (before) before.parentNode!.insertBefore(node, before);
     else el.append(node);
   }
+  placed.set(el, node);
+  hostOf.set(node, el);
   return node;
+}
+
+/* ------------------------------------------------------------------ *
+ * Rescuing translations the page's own layout hides
+ * ------------------------------------------------------------------ */
+
+/** Checked once per translation; set as soon as it has been measured, whether or not it moved. */
+const CHECKED = Symbol('yilin-checked');
+type Checkable = HTMLElement & { [CHECKED]?: true };
+
+/**
+ * Whether `node` is painting where the reader can see it.
+ *
+ * Height alone is not enough: a `-webkit-line-clamp` box gives the overflowing line a real height
+ * and simply does not paint it, so the rect has to be compared against whatever clips it.
+ */
+function isVisible(node: HTMLElement): boolean {
+  const rect = node.getBoundingClientRect();
+  if (rect.height < 1 || rect.width < 1) return false;
+  const view = node.ownerDocument.defaultView;
+  if (!view?.getComputedStyle) return true;
+  for (let box = node.parentElement; box; box = box.parentElement) {
+    const style = view.getComputedStyle(box);
+    const clamped = (style.webkitLineClamp || style.getPropertyValue('-webkit-line-clamp') || 'none') !== 'none';
+    const clips = clamped || (style.overflow !== 'visible' && style.overflow !== '');
+    if (!clips) {
+      if (box.tagName === 'BODY') break;
+      continue;
+    }
+    const limit = box.getBoundingClientRect();
+    // A scrollable box is fine: the reader can reach the text. Only what is cut off for good counts.
+    const reachable = style.overflowY === 'auto' || style.overflowY === 'scroll';
+    if (!reachable && (rect.top >= limit.bottom - 1 || rect.bottom <= limit.top + 1)) return false;
+    if (!reachable && (rect.left >= limit.right - 1 || rect.right <= limit.left + 1)) return false;
+    if (box.tagName === 'BODY') break;
+  }
+  return true;
+}
+
+/**
+ * Whether this translation is being rendered as a sliver: a column a few characters wide and many
+ * lines tall, which is what happens when a block of text lands in a box that was never meant to
+ * hold it (a responsive layout's hidden duplicate that gets shown, a flex item allowed to shrink
+ * below its content, a narrow rail). MSN's footer did this: one row of legal links is a single
+ * segment, and its translation stacked into a column one character wide beside the real footer.
+ *
+ * There is nowhere to move such a translation to — the box is the page's own, and every ancestor
+ * is just as narrow — so the honest answer is to take it back out. The reader loses one line of
+ * translation and keeps a page that looks the way its author built it.
+ *
+ * Deliberately measured rather than guessed at from CSS: the same shape arrives from flex, grid,
+ * `writing-mode`, tables and absolute positioning, and no list of properties would cover them.
+ */
+function stacksIntoSliver(node: HTMLElement): boolean {
+  if (node.dataset.compact !== undefined) return false;
+  const text = (node.textContent ?? '').trim();
+  if (text.length < 4) return false;
+  const rect = node.getBoundingClientRect();
+  if (rect.width < 1 || rect.height < 1) return false;
+  const view = node.ownerDocument.defaultView;
+  const line = Number.parseFloat(view?.getComputedStyle(node).lineHeight ?? '') || 16;
+  // Three lines or more of text in a box too narrow for a few characters: nothing reads like that.
+  return rect.width < 80 && rect.height > line * 2.5;
+}
+
+/**
+ * Whether this translation has pushed its own control past its edges — a button, tab or menu item
+ * with a fixed width that now cuts off its label ("Make MSN my homepage" reading "MSN my homepage
+ * 将 MSN 设"). Unlike a clamped paragraph there is nowhere better to put the text: a control's label
+ * belongs inside the control. So this is the one case where the right answer is to give up and
+ * leave the page as it was, rather than trade the original's legibility for the translation's.
+ *
+ * Only ever asked about compact (inline) translations, and only about horizontal overflow, which is
+ * what a one-line label runs out of; a paragraph growing taller is normal and must not be touched.
+ */
+function crowdsOut(node: HTMLElement): boolean {
+  if (node.dataset.compact === undefined) return false;
+  const view = node.ownerDocument.defaultView;
+  if (!view?.getComputedStyle) return false;
+  for (let box = node.parentElement; box && box.tagName !== 'BODY'; box = box.parentElement) {
+    const style = view.getComputedStyle(box);
+    if (style.overflowX === 'visible' || style.overflowX === '') continue;
+    if (style.overflowX === 'auto' || style.overflowX === 'scroll') return false; // Reachable by scrolling.
+    return box.scrollWidth > box.clientWidth + 1;
+  }
+  return false;
+}
+
+/**
+ * The nearest ancestor that clips, i.e. the box to step outside of. Stops before `body` and before
+ * anything that holds more than this paragraph, so a rescued translation lands beside the text it
+ * belongs to and never gets hoisted into page furniture.
+ */
+function clippingAncestor(node: HTMLElement, host: Element): Element | null {
+  const view = node.ownerDocument.defaultView;
+  if (!view?.getComputedStyle) return null;
+  for (let box: Element | null = node.parentElement; box && box.tagName !== 'BODY'; box = box.parentElement) {
+    const style = view.getComputedStyle(box);
+    const clamped = (style.webkitLineClamp || style.getPropertyValue('-webkit-line-clamp') || 'none') !== 'none';
+    if (clamped || (style.overflow !== 'visible' && style.overflow !== '')) return box;
+    // Past the paragraph itself, only keep climbing through wrappers that hold nothing else.
+    if (box !== host && box.children.length > 1) return null;
+  }
+  return null;
+}
+
+/**
+ * Pages hide our translations in ways no list of CSS properties will ever cover: a headline clamped
+ * to three lines, a card with a fixed height, a cell that only ever shows one row. Rather than
+ * learn each site's trick, every freshly rendered translation is measured once on the next frame,
+ * and one that is not actually on screen is moved just outside the box that was hiding it.
+ *
+ * This is what makes a site we have never seen work without a patch (MSN's feed, 2026-11-29: every
+ * card headline is `-webkit-line-clamp: 3`, so every translation was fetched, inserted and never
+ * painted — it read as "half the page didn't translate").
+ *
+ * Measuring forces layout, so the whole batch is read in one frame rather than per paragraph, and
+ * each translation is checked exactly once: if it is still hidden where it was moved to, that is
+ * the page's own doing and shoving it further out would only separate it from its text.
+ */
+const toCheck = new Set<Checkable>();
+let frame = 0;
+
+function runChecks(): void {
+  frame = 0;
+  const batch = [...toCheck];
+  toCheck.clear();
+  // Every read happens before every write, so the browser lays out once instead of once per node.
+  const live = batch.filter((node) => node.isConnected && !node[CHECKED]);
+  const verdicts = live.map((node) => ({ node, hidden: !isVisible(node), crowded: crowdsOut(node) || stacksIntoSliver(node) }));
+  for (const { node, hidden, crowded } of verdicts) {
+    node[CHECKED] = true;
+    // A label that no longer fits its control, or a block stacked into a sliver: take the
+    // translation back out. The page then looks exactly as it did before we touched it, which
+    // beats a button reading "MSN my homepage 将 MSN 设" or a column one character wide.
+    if (crowded) {
+      const host = hostOf.get(node);
+      if (host) {
+        host.setAttribute(SKIP_ATTR, '');
+        placed.delete(host);
+      }
+      node.remove();
+      continue;
+    }
+    if (!hidden) continue;
+    const host = node.closest(`[${SEGMENT_ATTR}]`) ?? node.parentElement;
+    if (!host) continue;
+    const box = clippingAncestor(node, host);
+    if (box?.parentNode) box.after(node);
+  }
+  for (const node of batch) node[CHECKED] = true;
+}
+
+function checkSoon(node: HTMLElement, view: Window | null): void {
+  if ((node as Checkable)[CHECKED]) return;
+  toCheck.add(node);
+  if (frame || !view?.requestAnimationFrame) return;
+  frame = view.requestAnimationFrame(runChecks);
+}
+
+/** Test seam: run the pending visibility checks now instead of waiting for the next frame. */
+export function flushVisibilityChecks(): void {
+  runChecks();
 }
 
 /** Whether our translation node is still attached to this paragraph (pages re-render and wipe it). */
@@ -103,6 +300,12 @@ function writeWithMath(node: HTMLElement, text: string, math: Element[] = []): v
 }
 
 export function renderTranslation(el: Element, state: RenderState, segmentId: string, compact = false): void {
+  // Withdrawn once, stays withdrawn. The controller puts our node back whenever it finds one
+  // missing (a page that re-renders its own paragraphs would otherwise lose the translation), and
+  // that rule and `runChecks`'s "take it back out" rule fought each other every time the page
+  // mutated: removed, restored, removed again, with the button flickering between translating and
+  // done (MSN, 2026-11-29). Whichever reason the audit had for withdrawing it still holds.
+  if (el.hasAttribute(SKIP_ATTR)) return;
   const node = translationNode(el, true, compact)!;
   // Translation-only mode shrinks the original to nothing, so the size the translation should take over
   // is read now, from the paragraph as the page styles it.
@@ -132,27 +335,45 @@ export function renderTranslation(el: Element, state: RenderState, segmentId: st
   } else if (state.kind === 'done') {
     // Translation output is untrusted: only ever written as text, never parsed as HTML.
     writeWithMath(node, state.text, state.math);
+    // Only finished text is worth measuring: the loading ellipsis is about to be replaced anyway.
+    checkSoon(node, el.ownerDocument.defaultView);
   } else {
     const retry = el.ownerDocument.createElement('button');
     retry.type = 'button';
     retry.setAttribute(RETRY_ATTR, segmentId);
     retry.textContent = state.retryLabel;
-    node.append(`${state.message} `, retry);
+    // Interface text gets the retry button without the sentence explaining the failure. A menu
+    // item, byline or tab is sized for its own label, so a full message reads as garbage in the
+    // page ("Fluctus - Video 请先在设置中登录阅渡账号。" on MSN, 2026-11-29) — and the reader is
+    // told what went wrong by the popup and the page banner regardless. Same reasoning as the
+    // compact loading state above, which is an ellipsis rather than "translating…".
+    if (compact) node.append(retry);
+    else node.append(`${state.message} `, retry);
   }
 }
 
 export function removeTranslation(el: Element): void {
   translationNode(el, false)?.remove();
+  placed.delete(el);
   el.removeAttribute(HOST_ATTR);
+  el.removeAttribute(SKIP_ATTR);
 }
 
 export function removeAllTranslations(doc: Document): void {
-  doc.querySelectorAll(`[${YILIN_ATTR}="translation"]`).forEach((n) => n.remove());
+  // Collect shadow roots that hold our nodes before removing them.
+  const shadowRootsWithStyle = new Set<ShadowRoot>();
+  doc.querySelectorAll(`[${YILIN_ATTR}]`).forEach((n) => {
+    const sr = n.getRootNode();
+    if (sr !== doc) shadowRootsWithStyle.add(sr as ShadowRoot);
+    n.remove();
+  });
   doc.querySelectorAll(`[${HOST_ATTR}]`).forEach((n) => n.removeAttribute(HOST_ATTR));
+  doc.querySelectorAll(`[${SKIP_ATTR}]`).forEach((n) => n.removeAttribute(SKIP_ATTR));
   doc.documentElement.removeAttribute(MODE_ATTR);
   // Unwrap the paragraphs we wrapped, leaving the page exactly as it was found.
   doc.querySelectorAll(`[${LINE_ATTR}]`).forEach((n) => n.replaceWith(...n.childNodes));
   doc.getElementById(STYLE_ID)?.remove();
+  for (const sr of shadowRootsWithStyle) sr.querySelector(`#${STYLE_ID}`)?.remove();
 }
 
 export function buildStyle(settings: Settings): string {
@@ -232,6 +453,7 @@ html[${MODE_ATTR}="translation"] [${HOST_ATTR}="done"] span.yilin-translation[${
 }
 
 export function applyStyle(doc: Document, settings: Settings): void {
+  _latestCss = buildStyle(settings);
   let style = doc.getElementById(STYLE_ID);
   if (!style) {
     style = doc.createElement('style');
@@ -239,7 +461,16 @@ export function applyStyle(doc: Document, settings: Settings): void {
     style.setAttribute(YILIN_ATTR, 'style');
     (doc.head ?? doc.documentElement).append(style);
   }
-  style.textContent = buildStyle(settings);
+  style.textContent = _latestCss;
+  // Keep any shadow-root copies in sync when settings change (colour, font size, display mode…).
+  // Use duck-typing: getRootNode() returns ShadowRoot or Document; not-document = shadow root.
+  doc.querySelectorAll(`[${YILIN_ATTR}="translation"]`).forEach((el) => {
+    const sr = el.getRootNode();
+    if (sr !== doc) {
+      const shadowStyle = (sr as ShadowRoot).querySelector(`#${STYLE_ID}`);
+      if (shadowStyle) shadowStyle.textContent = _latestCss;
+    }
+  });
   const mode: DisplayMode = settings.displayMode;
   if (mode === 'translation') doc.documentElement.setAttribute(MODE_ATTR, 'translation');
   else doc.documentElement.removeAttribute(MODE_ATTR);

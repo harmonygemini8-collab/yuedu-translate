@@ -56,8 +56,25 @@ export const CAPTION_SELECTORS = [
   '[class*="textTrackDisplay" i]',
 ];
 
-/** Reads a real text track. The cues are already parsed by the browser, so the whole file is known. */
-export function trackFeed(track: TextTrack): CueFeed {
+/**
+ * Reads a real text track. For a video of known length the whole file is loaded up front and
+ * every cue is final, so the whole thing is worth translating ahead of time (the `all()`-based
+ * path in `draw()`). A live broadcast is different even though it is still a real `<track>`: its
+ * element, a hidden `kind="subtitles"` track Bloomberg (and similar live-news players) keep
+ * permanently attached and feed cues into in real time from their own live captioning/ASR service,
+ * independent of whatever on/off "CC" toggle the player's own UI shows -- `findFeeds` below picks
+ * up any track whose kind matches, regardless of that toggle, which is why translated captions can
+ * appear on a stream whose visible CC button looks off (real report, 2026-11-23: no speech
+ * recognition of our own exists, so this was never anything we generated). Those cues are rewritten
+ * and briefly blanked the same way the DOM-captured kind is, which `live: true` already has a
+ * "wait for it to hold still" path for (`settle()`) -- a track feed never set the flag, so a live
+ * one went through the "translate every line once, from a file assumed already complete" path
+ * instead, re-requesting a translation for every micro-revision and blanking the overlay the moment
+ * `activeCues` had a brief gap between them. `video.duration` is `Infinity` (or unknown, `NaN`) for
+ * exactly this kind of stream per the HTML spec, which is the signal used here rather than guessing
+ * from the track's own content.
+ */
+export function trackFeed(track: TextTrack, video?: HTMLVideoElement): CueFeed {
   const previousMode = track.mode;
   // `hidden` loads the cues without the browser drawing them; `disabled` would leave cues empty.
   track.mode = 'hidden';
@@ -80,6 +97,7 @@ export function trackFeed(track: TextTrack): CueFeed {
     release() {
       track.mode = previousMode;
     },
+    live: video ? !Number.isFinite(video.duration) : false,
   };
 }
 
@@ -130,6 +148,11 @@ interface Attachment {
   /** The player's whole caption file with its times, once it has been seen; it takes over from `feed`. */
   timed?: TimedFeed;
   stopTimed?: () => void;
+  /** What the player was playing when that file arrived, so cues are dropped once it moves on. */
+  timedSrc?: string;
+  /** That file's whole text, and whether a line the player itself drew has been found in it. */
+  timedText?: string;
+  timedMatched?: boolean;
   /** Live captions only: the last text that stopped changing, and the pair (original, translation) on screen for it. */
   settleTimer?: ReturnType<typeof setTimeout>;
   settled?: string;
@@ -209,10 +232,17 @@ export class SubtitleTranslator {
   private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
   private offset: { x: number; y: number };
   private drag: { pointerId: number; startX: number; startY: number; fromX: number; fromY: number } | undefined;
+  private externalVideo: HTMLVideoElement | undefined;
+  private externalOverlay: HTMLElement | undefined;
 
   constructor(private doc: Document, private options: SubtitleOptions) {
     this.settings = options.settings;
-    this.offset = { ...(options.offset ?? { x: 0, y: 0 }) };
+    // The offset is a fraction of the picture (see place()). Anything saved before that change was
+    // a pixel count, so it falls outside the fraction range and the captions start where they
+    // should instead of somewhere off the picture.
+    const saved = options.offset ?? { x: 0, y: 0 };
+    const fraction = (value: number) => (Number.isFinite(value) && Math.abs(value) <= 0.45 ? value : 0);
+    this.offset = { x: fraction(saved.x), y: fraction(saved.y) };
   }
 
   /** Moves the subtitles back under the picture after a drag put them somewhere unhelpful. */
@@ -241,6 +271,21 @@ export class SubtitleTranslator {
       const attachment = this.attached.get(video);
       if (attachment?.overlay.parentElement) this.place(video, attachment.overlay);
     }
+    if (this.externalVideo && this.externalOverlay?.parentElement) this.place(this.externalVideo, this.externalOverlay);
+  };
+
+  /**
+   * Entering fullscreen fires the event before the picture has been resized, so measuring then
+   * reads the window's old geometry and the captions keep the size they had. Measuring again on
+   * the next frames costs nothing and is what makes the change take effect on the first sentence.
+   */
+  private followSoon = () => {
+    this.follow();
+    const view = this.doc.defaultView;
+    view?.requestAnimationFrame?.(() => {
+      this.follow();
+      view.requestAnimationFrame?.(this.follow);
+    });
   };
 
   /**
@@ -266,6 +311,39 @@ export class SubtitleTranslator {
     return this.active;
   }
 
+  /** Draws a caption supplied by the no-CC audio recognizer over the main video. */
+  showExternalCaption(source: string, translation?: string, note?: string): void {
+    const trimCaption = (text: string) => {
+      const clean = text.replace(/\s+/g, ' ').trim();
+      return clean.length > 320 ? `…${clean.slice(-319)}` : clean;
+    };
+    const sourceCaption = trimCaption(source);
+    const translationCaption = translation ? trimCaption(translation) : undefined;
+    const video = this.mainVideo() ?? this.doc.querySelector<HTMLVideoElement>('video');
+    if (!video || !sourceCaption) return;
+    this.ensureStyle();
+    if (!this.externalOverlay) {
+      this.doc.querySelectorAll<HTMLElement>('.yilin-live-asr').forEach((old) => old.remove());
+      this.externalOverlay = this.doc.createElement('div');
+      this.externalOverlay.setAttribute('data-yilin', SUBTITLE_ATTR_VALUE);
+      this.externalOverlay.className = 'yilin-subtitle yilin-live-asr';
+      this.makeDraggable(video, this.externalOverlay);
+      this.doc.documentElement.append(this.externalOverlay);
+    }
+    this.externalVideo = video;
+    this.externalOverlay.replaceChildren();
+    if (this.settings.displayMode !== 'translation') this.externalOverlay.append(this.row(sourceCaption, 'source'));
+    if (translationCaption) this.externalOverlay.append(this.row(translationCaption, 'translation'));
+    if (note) this.externalOverlay.append(this.row(note, 'note'));
+    this.place(video, this.externalOverlay);
+  }
+
+  clearExternalCaption(): void {
+    this.externalOverlay?.remove();
+    this.externalOverlay = undefined;
+    this.externalVideo = undefined;
+  }
+
   start(): void {
     if (this.active) return;
     this.active = true;
@@ -275,10 +353,10 @@ export class SubtitleTranslator {
     const view = this.doc.defaultView;
     view?.addEventListener('scroll', this.follow, { passive: true, capture: true });
     view?.addEventListener('resize', this.follow, { passive: true });
-    this.doc.addEventListener('fullscreenchange', this.follow);
+    this.doc.addEventListener('fullscreenchange', this.followSoon);
     // Safari and players still on the prefixed API fire only this one; without it the overlay keeps
     // the size and position it had in the window after the picture has gone full-screen.
-    this.doc.addEventListener('webkitfullscreenchange', this.follow);
+    this.doc.addEventListener('webkitfullscreenchange', this.followSoon);
     // Players are mounted late and swapped between clips, so one look at start is not enough.
     this.scan = new MutationObserver(() => this.look());
     this.scan.observe(this.doc.documentElement, { childList: true, subtree: true });
@@ -337,16 +415,43 @@ export class SubtitleTranslator {
       pollMs: this.options.pollMs,
     });
     attachment.timed = timed;
+    attachment.timedSrc = video.currentSrc;
+    attachment.timedText = clean(timed.all().join(' ')).toLowerCase();
+    attachment.timedMatched = undefined;
     attachment.stopTimed = timed.onChange(() => this.draw(video));
     void this.prefetch(video);
     this.draw(video);
   }
 
-  /** The caption file while it is for the video on the page; otherwise whatever the player draws. */
-  private feedOf(attachment: Attachment): CueFeed {
+  /**
+   * The caption file, but only while we can show it belongs to what this player is playing;
+   * otherwise whatever the player itself draws, which is always about the right video even though
+   * its timing is the player's (doc/12 §23).
+   */
+  private feedOf(video: HTMLVideoElement, attachment: Attachment): CueFeed {
     const { timed } = attachment;
+    if (!timed) return attachment.feed;
+    // A dedicated video page names its video, so the file can be checked against it.
     const here = pageVideoId(this.doc);
-    return timed && (!here || !timed.videoId || timed.videoId === here) ? timed : attachment.feed;
+    if (here) return timed.videoId && timed.videoId !== here ? attachment.feed : timed;
+    // The player moved on to the next clip in its list, so the file is about something else now.
+    if (attachment.timedSrc && video.currentSrc && attachment.timedSrc !== video.currentSrc) return attachment.feed;
+    // Nothing names the video, and a news homepage runs several players, so the file has to earn
+    // this one: it is used once a line the player itself drew is found in it. Binding them by text
+    // is what works here -- an id needs the page to provide one, and counting the players on the
+    // page only ever guessed, which showed one clip's captions over another's picture. Until a line
+    // matches, the player's own captions are shown: their timing is the player's (doc/12 §23), but
+    // they are at least about the video on screen.
+    if (attachment.timedMatched === undefined) {
+      const shown = clean(attachment.feed.active().join(' ')).toLowerCase();
+      // Long enough to mean something: a player draws its captions a few words at a time, and a
+      // short fragment would match almost any file.
+      if (shown.length >= 12) attachment.timedMatched = attachment.timedText?.includes(shown.slice(0, 24)) ?? false;
+    }
+    // Only a line that contradicts the file rejects it. A player that has drawn nothing — its
+    // captions off, or none of its own to draw — proves nothing either way, and there the file is
+    // the only source there is: refusing it would mean showing no captions at all.
+    return attachment.timedMatched === false ? attachment.feed : timed;
   }
 
   stop(): void {
@@ -359,8 +464,8 @@ export class SubtitleTranslator {
     const view = this.doc.defaultView;
     view?.removeEventListener('scroll', this.follow, { capture: true });
     view?.removeEventListener('resize', this.follow);
-    this.doc.removeEventListener('fullscreenchange', this.follow);
-    this.doc.removeEventListener('webkitfullscreenchange', this.follow);
+    this.doc.removeEventListener('fullscreenchange', this.followSoon);
+    this.doc.removeEventListener('webkitfullscreenchange', this.followSoon);
     for (const [video, attachment] of this.attached) {
       clearTimeout(attachment.settleTimer);
       video.removeEventListener('timeupdate', this.follow);
@@ -371,6 +476,7 @@ export class SubtitleTranslator {
       this.attached.delete(video);
     }
     this.doc.documentElement.removeAttribute(PAGE_HIDES_CAPTIONS_ATTR);
+    this.clearExternalCaption();
     this.doc.getElementById(STYLE_ID)?.remove();
     this.doc.getElementById(COLOUR_STYLE_ID)?.remove();
     this.options.onActiveChange?.();
@@ -456,7 +562,7 @@ export class SubtitleTranslator {
   /** Translates the whole file at once where the player gives us one, so playback never waits. */
   private async prefetch(video: HTMLVideoElement): Promise<void> {
     const attachment = this.attached.get(video);
-    const lines = attachment ? this.feedOf(attachment).all() : [];
+    const lines = attachment ? this.feedOf(video, attachment).all() : [];
     if (lines.length > 0) await this.request(lines);
     this.draw(video);
   }
@@ -503,7 +609,7 @@ export class SubtitleTranslator {
   private draw(video: HTMLVideoElement): void {
     const attachment = this.attached.get(video);
     if (!attachment) return;
-    const feed = this.feedOf(attachment);
+    const feed = this.feedOf(video, attachment);
     const lines = feed.active();
     const { overlay } = attachment;
     if (lines.length === 0) {
@@ -580,7 +686,7 @@ export class SubtitleTranslator {
    * the boxes flow inline, so two short lines ended up side by side and the pair read as one
    * sentence.
    */
-  private row(text: string, kind: 'source' | 'translation'): HTMLElement {
+  private row(text: string, kind: 'source' | 'translation' | 'note'): HTMLElement {
     const p = this.doc.createElement('p');
     p.className = `yilin-subtitle-line yilin-subtitle-${kind}`;
     // Translation output is untrusted: only ever written as text.
@@ -604,7 +710,14 @@ export class SubtitleTranslator {
     overlay.addEventListener('pointermove', (event) => {
       const pointer = event as PointerEvent;
       if (this.drag?.pointerId !== pointer.pointerId) return;
-      this.offset = { x: this.drag.fromX + (pointer.clientX - this.drag.startX), y: this.drag.fromY + (pointer.clientY - this.drag.startY) };
+      // Stored as a fraction of the picture so the spot survives going fullscreen (see place()),
+      // and clamped so a stray drag can never park the captions outside the picture entirely.
+      const pic = this.picture(video);
+      const clamp = (value: number) => Math.max(-0.45, Math.min(0.45, value));
+      this.offset = {
+        x: clamp(this.drag.fromX + (pointer.clientX - this.drag.startX) / (pic?.width || 1)),
+        y: clamp(this.drag.fromY + (pointer.clientY - this.drag.startY) / (pic?.height || 1)),
+      };
       this.draw(video);
     });
     const end = (event: Event) => {
@@ -619,45 +732,69 @@ export class SubtitleTranslator {
   }
 
   /**
-   * The overlay is positioned against the video's own box rather than put inside the player, so no
-   * player's layout has to cooperate. In fullscreen only the fullscreen element's subtree is drawn,
-   * so the overlay moves in there.
+   * The picture the viewer is looking at, which is not the same thing as the <video> element's box.
+   * A player that fullscreens a container leaves that box at its windowed size -- Bloomberg's still
+   * measures about 300px with the video filling the screen -- and a film whose shape differs from
+   * its box is letterboxed inside it. Everything about the overlay follows the picture, so the
+   * captions neither stay small full-screen nor sit on a black bar.
+   */
+  private picture(video: HTMLVideoElement): { left: number; top: number; width: number; height: number } | null {
+    const rect = video.getBoundingClientRect?.();
+    if (!rect) return null;
+    const doc = this.doc as Document & { webkitFullscreenElement?: Element | null };
+    const full = doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+    // Only for the video that is actually in there: every other player on the page would otherwise
+    // be handed the screen's geometry and draw its captions in the same spot.
+    const outer = full?.contains(video) ? full.getBoundingClientRect?.() : undefined;
+    const box = outer && outer.width > rect.width ? outer : rect;
+    const ratio = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 0;
+    if (!ratio || !box.width || !box.height) return { left: box.left, top: box.top, width: box.width, height: box.height };
+    const width = Math.min(box.width, box.height * ratio);
+    const height = Math.min(box.height, box.width / ratio);
+    return { left: box.left + (box.width - width) / 2, top: box.top + (box.height - height) / 2, width, height };
+  }
+
+  /**
+   * The overlay is positioned against the picture rather than put inside the player, so no player's
+   * layout has to cooperate. In fullscreen only the fullscreen element's subtree is drawn, so the
+   * overlay moves in there.
    */
   private place(video: HTMLVideoElement, overlay: HTMLElement): void {
     const host = this.doc.fullscreenElement ?? this.doc.body;
+    // A news page runs several players at once. While one of them is fullscreen it is the only
+    // picture on screen, so the others' captions have no place to be: left drawn, they are moved
+    // into the fullscreen element along with everything else and stack on top of its own captions.
+    if (this.doc.fullscreenElement && !this.doc.fullscreenElement.contains(video)) {
+      overlay.remove();
+      return;
+    }
     if (overlay.parentElement !== host) host.append(overlay);
-    const rect = video.getBoundingClientRect?.();
+    const pic = this.picture(video);
     // A feed thumbnail autoplaying under the pointer is this small. Drawing there once produced a
     // column one word wide across the page, with the real player's captions untouched.
-    if (!rect || rect.width < MIN_VIDEO_WIDTH) {
+    if (!pic || pic.width < MIN_VIDEO_WIDTH) {
       overlay.remove();
       return;
     }
     const fixed = host === this.doc.body;
     const hostRect = fixed ? null : (host as Element).getBoundingClientRect?.();
     overlay.style.position = fixed ? 'fixed' : 'absolute';
-    overlay.style.left = `${rect.left - (hostRect?.left ?? 0) + this.offset.x}px`;
-    overlay.style.width = `${rect.width}px`;
+    // The viewer's drag is a fraction of the picture, not a pixel count: a spot chosen over a
+    // 350px article embed would otherwise be a few pixels from the top-left corner full-screen.
+    overlay.style.left = `${pic.left - (hostRect?.left ?? 0) + pic.width * this.offset.x}px`;
+    overlay.style.width = `${pic.width}px`;
     // Sits just above the player's own control bar, until the viewer drags it elsewhere.
-    overlay.style.top = `${rect.top - (hostRect?.top ?? 0) + rect.height * 0.74 + this.offset.y}px`;
-    // Caption size follows the picture, and the picture is bigger than the <video> box on players
-    // that fullscreen a container and leave that box alone -- which is what kept the text tiny
-    // full-screen. So fullscreen is read three ways: the standard property, the webkit one, and
-    // failing both, the geometry. Written as px variables the rules read, because a container-query
-    // size would be starved by the same unreliable box.
-    const doc = this.doc as Document & { webkitFullscreenElement?: Element | null };
-    const viewW = doc.documentElement?.clientWidth ?? 0;
-    const viewH = doc.documentElement?.clientHeight ?? 0;
-    const fullscreen = doc.fullscreenElement != null
-      || doc.webkitFullscreenElement != null
-      || (viewW > 0 && viewH > 0 && rect.width >= viewW * 0.9 && rect.height >= viewH * 0.8);
-    const basis = fullscreen ? Math.max(rect.width, viewW) : rect.width;
-    // The ceilings, not the ratio, are what hold fullscreen back. 3% reads well on a windowed
-    // player, but the same 3% of a 2000px screen is a wall of text: going fullscreen enlarges the
-    // picture, not the viewer's distance from it, so the caption only needs to grow a little. The
-    // caps sit just above a wide windowed player, which leaves those sizes untouched.
-    overlay.style.setProperty('--yilin-cap', `${Math.max(18, Math.min(basis * 0.03, 36))}px`);
-    overlay.style.setProperty('--yilin-cap-src', `${Math.max(15, Math.min(basis * 0.024, 29))}px`);
+    overlay.style.top = `${pic.top - (hostRect?.top ?? 0) + pic.height * (0.74 + this.offset.y)}px`;
+    // Captions do not scale with the picture, because going fullscreen enlarges the picture and not
+    // the viewer's distance from it. No single percentage can serve both ends: 3% of a 350px
+    // article embed is 10px, unreadable, while 3% of a 1200px fullscreen picture filled the width
+    // and wrapped. So the size is a line through two measured points instead -- 15px over a 350px
+    // embed, 26px over a 1200px picture -- which puts a 1920px screen at 36px, about 1.9% of its
+    // width, where broadcast captions sit. The ceiling is only for screens wider than that.
+    const cap = Math.max(15, Math.min(15 + (pic.width - 350) * 0.0131, 40));
+    overlay.style.setProperty('--yilin-cap', `${cap}px`);
+    // The original reads as the quieter of the pair, and never below the size it stops being legible.
+    overlay.style.setProperty('--yilin-cap-src', `${Math.max(13, cap * 0.8)}px`);
   }
 
   private ensureStyle(): void {
@@ -667,11 +804,11 @@ export class SubtitleTranslator {
       style.textContent = `
 .yilin-subtitle {
   position: fixed;
-  z-index: 2147483000;
-  margin: 0;
-  padding: 0 2%;
-  box-sizing: border-box;
-  text-align: center;
+  z-index: 2147483000 !important;
+  margin: 0 !important;
+  padding: 0 2% !important;
+  box-sizing: border-box !important;
+  text-align: center !important;
   /* The overlay's width is set to the video's own width (see place()), so making it a query
      container lets the caption font scale with the PICTURE, not the viewport. A vw-based size was
      nearly constant between windowed and fullscreen on a maximised browser, so the text looked too
@@ -682,25 +819,37 @@ export class SubtitleTranslator {
   touch-action: none;
   user-select: none;
 }
-.yilin-subtitle-line {
-  display: block;
-  width: fit-content;
-  max-width: 100%;
-  margin: 3px auto 0;
-  padding: 2px 10px;
-  border-radius: 4px;
-  font-family: system-ui, sans-serif;
-  /* place() computes the exact px from the picture size (screen width in fullscreen, the video box
-     when windowed) and sets these variables on the overlay; the cqw fallback only applies before the
-     first place(). A player whose <video> box measures small — Bloomberg's reads 300px even at
-     fullscreen — would otherwise starve a container-query size, so the JS value is authoritative. */
-  font-size: var(--yilin-cap, clamp(18px, 3cqw, 60px));
-  line-height: 1.35;
-  text-align: center;
+/* Two classes deep, and every declaration !important, because in fullscreen the overlay has to live
+   INSIDE the player (only the fullscreen element's subtree is drawn) and the player's own stylesheet
+   then applies to it. Bloomberg's video.js has a descendant rule that beat a single-class selector
+   and rendered the captions at 12px while our variable correctly said 35.67px -- the size was never
+   the problem, the cascade was. Anything here that decides how the caption reads has to outrank it. */
+.yilin-subtitle .yilin-subtitle-line {
+  display: block !important;
+  width: fit-content !important;
+  max-width: 100% !important;
+  margin: 3px auto 0 !important;
+  padding: 2px 10px !important;
+  border-radius: 4px !important;
+  font-family: system-ui, sans-serif !important;
+  /* place() measures the picture and sets these variables on the overlay, whose own width is the
+     picture's; the cqw fallback only applies before the first place(). The JS value stays
+     authoritative because a container query can only read the box we gave the overlay, and the
+     thing worth measuring — the picture — is not always the <video> box that box comes from. */
+  font-size: var(--yilin-cap, clamp(18px, 3cqw, 60px)) !important;
+  line-height: 1.35 !important;
+  text-align: center !important;
 }
-.yilin-subtitle-source {
-  color: #fff;
-  font-size: var(--yilin-cap-src, clamp(15px, 2.4cqw, 48px));
+.yilin-subtitle .yilin-subtitle-source {
+  color: #fff !important;
+  font-size: var(--yilin-cap-src, clamp(15px, 2.4cqw, 48px)) !important;
+}
+/* Development builds only: how far the live speech captions trail the audio. */
+.yilin-subtitle .yilin-subtitle-note {
+  color: #ffd166 !important;
+  background: rgba(0, 0, 0, 0.6) !important;
+  font-size: 13px !important;
+  font-variant-numeric: tabular-nums !important;
 }
 /* Players we draw for ourselves keep their own captions hidden, or the original shows twice. */
 [${CAPTIONS_OFF_ATTR}] { visibility: hidden !important; }
@@ -723,12 +872,15 @@ export class SubtitleTranslator {
       (this.doc.head ?? this.doc.documentElement).append(sheet);
     }
     // The original sits on the same background as its translation, so the pair reads as one block.
+    // Two classes deep for the same reason the base sheet is (see ensureStyle): inside a player's
+    // own subtree, a single-class selector loses to the player's descendant rules even when the
+    // declaration is !important.
     sheet.textContent = `
-.yilin-subtitle-source,
-.yilin-subtitle-translation {
+.yilin-subtitle .yilin-subtitle-source,
+.yilin-subtitle .yilin-subtitle-translation {
   background: ${this.settings.subtitleBackground} !important;
 }
-.yilin-subtitle-translation {
+.yilin-subtitle .yilin-subtitle-translation {
   color: ${this.settings.subtitleColor} !important;
 }
 `;
@@ -754,7 +906,7 @@ function findFeeds(doc: Document, skip?: ReadonlyMap<HTMLVideoElement, unknown>)
     if (chosen) {
       // A player with its own caption renderer (video.js and friends) draws the cues itself even
       // though the track is hidden, so its container is hidden along with the track.
-      found.push({ video, feed: host ? hidingCaptions(trackFeed(chosen), host) : trackFeed(chosen) });
+      found.push({ video, feed: host ? hidingCaptions(trackFeed(chosen, video), host) : trackFeed(chosen, video) });
       continue;
     }
     if (host) found.push({ video, feed: domFeed(host) });

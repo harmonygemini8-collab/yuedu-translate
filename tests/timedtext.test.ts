@@ -115,5 +115,62 @@ describe('parseTimedText', () => {
       );
       expect(cues).toEqual([{ start: 123500, end: 125000, text: 'short form' }]);
     });
+
+    it('splits a paragraph held on screen for half a minute into its sentences, at their own times', () => {
+      // Broadcast roll-up captions converted to WebVTT look like this: one cue, one paragraph, held
+      // for as long as it takes to say it -- so its last sentence is on screen long before anyone
+      // has said it. Each sentence gets the share of the span its length earns.
+      const cues = parseTimedText(
+        ['WEBVTT', '', '00:00:10.000 --> 00:00:40.000', 'Fascinating story by our colleague. Caught my eye and I know it caught yours too. So I have been asking everybody.'].join('\n'),
+        'vtt',
+      );
+      expect(cues).toHaveLength(3);
+      expect(cues.map((cue) => cue.text)).toEqual(['Fascinating story by our colleague.', 'Caught my eye and I know it caught yours too.', 'So I have been asking everybody.']);
+      // In order, touching, and still inside the cue the file gave.
+      expect(cues[0]!.start).toBe(10000);
+      expect(cues.at(-1)!.end).toBeCloseTo(40000, 6);
+      for (const [i, cue] of cues.entries()) {
+        expect(cue.end).toBeGreaterThan(cue.start);
+        if (i > 0) expect(cue.start).toBe(cues[i - 1]!.end);
+      }
+      // The longest sentence is on screen longest.
+      expect(cues[1]!.end - cues[1]!.start).toBeGreaterThan(cues[2]!.end - cues[2]!.start);
+    });
+
+    it('leaves ordinary subtitles alone: a cue has to be both long and wordy to be a paragraph', () => {
+      // Either test on its own would catch normal subtitles. A line can sit on screen for twenty
+      // seconds over a silence, and a wordy one can go by in three; neither is a rolled-up
+      // paragraph, and splitting them would move captions the author placed by hand.
+      const held = 'A line left on screen for a while. And a second sentence after it.';
+      const quick = 'Well. I had not thought of it that way before, and now I am not sure what to say to you.';
+      const cues = parseTimedText(
+        ['WEBVTT', '', '00:01:00.000 --> 00:01:20.000', held, '', '00:02:00.000 --> 00:02:03.000', quick, ''].join('\n'),
+        'vtt',
+      );
+      expect(cues.map((cue) => cue.text)).toEqual([held, quick]);
+    });
+
+    it('does not mistake an abbreviation for the end of a sentence', () => {
+      // "U.S." and "Dept." are why a boundary has to leave a sentence's worth of text behind it.
+      const text = 'The U.S. Dept. of Labor said the revision was larger than anyone had expected it to be. It changed the picture.';
+      const cues = parseTimedText(['WEBVTT', '', '00:00:10.000 --> 00:00:40.000', text].join('\n'), 'vtt');
+      expect(cues.map((cue) => cue.text)).toEqual([
+        'The U.S. Dept. of Labor said the revision was larger than anyone had expected it to be.',
+        'It changed the picture.',
+      ]);
+    });
+
+    it('leaves a normally authored file alone, however its sentences fall', () => {
+      // Short cues are one caption as written. Splitting those would cut a caption in half and show
+      // the pieces at times the author never chose.
+      const cues = parseTimedText(
+        ['WEBVTT', '', '00:00:01.000 --> 00:00:04.000', 'Yes. No. Maybe.', '', '00:00:10.000 --> 00:00:30.000', 'One long unbroken thought with no full stop'].join('\n'),
+        'vtt',
+      );
+      expect(cues).toEqual([
+        { start: 1000, end: 4000, text: 'Yes. No. Maybe.' },
+        { start: 10000, end: 30000, text: 'One long unbroken thought with no full stop' },
+      ]);
+    });
   });
 });
