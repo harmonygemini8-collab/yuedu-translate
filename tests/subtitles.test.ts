@@ -617,6 +617,31 @@ describe('subtitle translation (FR-19)', () => {
     }
   });
 
+  it('draws the overlay beside the video, not inside it, when the player fullscreens the <video> itself', async () => {
+    // A <video> element cannot render arbitrary children (no slot of its own) any more than an
+    // un-slotted shadow host can -- a player whose fullscreen target is the <video> tag itself would
+    // otherwise swallow the overlay the same way the shadow-host case above does.
+    const feed = fakeFeed(['Video is fullscreen.']);
+    translator({ translate: echo('视频全屏'), settings: settings(), feeds: () => [{ video: video(), feed }] });
+    await flush();
+    feed.show('Video is fullscreen.');
+    const overlay = document.querySelector('[data-yilin="subtitle"]') as HTMLElement;
+
+    // A wrapper distinct from <body>, so the assertion below cannot pass by the overlay simply
+    // staying where it already was.
+    const wrapper = document.createElement('div');
+    document.body.append(wrapper);
+    wrapper.append(video());
+    Object.defineProperty(document, 'fullscreenElement', { value: video(), configurable: true });
+    document.dispatchEvent(new Event('fullscreenchange'));
+    try {
+      expect(overlay.parentNode).toBe(wrapper);
+      expect(overlay.parentNode).not.toBe(video());
+    } finally {
+      Object.defineProperty(document, 'fullscreenElement', { value: null, configurable: true });
+    }
+  });
+
   it('ignores a drag position saved as pixels by an older version', async () => {
     const feed = fakeFeed(['Old save.']);
     // 10 and -20 were pixels; read as fractions they would put the captions off the picture.

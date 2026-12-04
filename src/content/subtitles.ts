@@ -823,7 +823,10 @@ export class SubtitleTranslator {
     // video); it only paints its own shadow tree, so a plain light-DOM append() here is never drawn
     // -- contains() still reports it as a descendant, but its rendered size is 0x0. Draw inside that
     // shadow tree instead, with its own copy of the stylesheet (shadow roots do not see <head> either).
-    const target: Element | ShadowRoot = host.shadowRoot ?? host;
+    let target: Element | ShadowRoot = host.shadowRoot ?? host;
+    // Some players fullscreen the <video> element directly. A <video> has no slot of its own and
+    // cannot render arbitrary children either, so the overlay goes beside it instead of inside it.
+    if (target instanceof HTMLVideoElement) target = (target.parentNode as Element | ShadowRoot | null) ?? target;
     if (target instanceof ShadowRoot) this.ensureStyleInRoot(target);
     if (overlay.parentNode !== target) target.append(overlay);
     const pic = this.picture(video);
