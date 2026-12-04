@@ -815,7 +815,12 @@ export class SubtitleTranslator {
     // A news page runs several players at once. While one of them is fullscreen it is the only
     // picture on screen, so the others' captions have no place to be: left drawn, they are moved
     // into the fullscreen element along with everything else and stack on top of its own captions.
-    if (this.doc.fullscreenElement && !this.doc.fullscreenElement.contains(video)) {
+    // `Element.contains()` only walks the DOM tree it is called on -- it does NOT cross into a
+    // shadow root, even one hosted by `this` itself (confirmed live: a host does not "contain" its
+    // own shadow-root children). MSN nests the video two shadow levels under the fullscreen element,
+    // so the plain `.contains()` this used to be always read false there and removed the overlay
+    // before place() got anywhere near drawing it.
+    if (this.doc.fullscreenElement && !containsAcrossShadow(this.doc.fullscreenElement, video)) {
       overlay.remove();
       return;
     }
@@ -899,6 +904,21 @@ export class SubtitleTranslator {
       if (s) s.textContent = colourCss(this.settings);
     }
   }
+}
+
+/**
+ * `ancestor.contains(node)` stops at a shadow boundary -- it is false even for a node inside
+ * `ancestor`'s own shadow root (confirmed live in Chrome, not just jsdom). Walking up through
+ * `parentNode`, and through a `ShadowRoot`'s `.host` where `parentNode` runs out, crosses those
+ * boundaries the way the composed (rendered) tree actually nests them.
+ */
+function containsAcrossShadow(ancestor: Node, node: Node): boolean {
+  let n: Node | null = node;
+  while (n) {
+    if (n === ancestor) return true;
+    n = n.parentNode ?? (n instanceof ShadowRoot ? n.host : null);
+  }
+  return false;
 }
 
 function baseSubtitleCss(): string {

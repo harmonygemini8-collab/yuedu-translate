@@ -584,34 +584,38 @@ describe('subtitle translation (FR-19)', () => {
   });
 
   it('draws the overlay inside a shadow-host fullscreen element instead of losing it (real bug: MSN, 2026-12-04)', async () => {
-    // MSN's player fullscreens a custom element two shadow levels above the <video>. That element
-    // only paints its own shadow tree, so appending the overlay to it directly (a plain light-DOM
-    // child, unassigned to any <slot>) rendered at 0x0 -- present in the DOM, invisible on screen --
-    // even though `fullscreenElement.contains(video)` still reported true. The fix draws the overlay
-    // inside that shadow root instead, with its own copy of the stylesheet.
+    // MSN's player fullscreens a custom element (<VIDEO-CARD>) two shadow levels above the <video>
+    // (<VIDEO-CARD> -> its shadow root -> <CONTENT-VIDEO-PLAYER> -> its own shadow root -> <video>).
+    // Confirmed live against MSN's own devtools console, this broke two separate things at once:
+    // (1) `Element.contains()` does not cross into a shadow root at all, even one level -- a host
+    // does not "contain" its own shadow-root children by this check, let alone a grandchild two
+    // shadow boundaries down -- so the existing `fullscreenElement.contains(video)` guard always
+    // read false here and removed the overlay before place() drew anything; (2) even past that, the
+    // fullscreen element only paints its own shadow tree, so a plain light-DOM append() to it is
+    // never drawn (present in the DOM, 0x0 on screen).
     const feed = fakeFeed(['Shadow fullscreen.']);
     translator({ translate: echo('影子全屏'), settings: settings(), feeds: () => [{ video: video(), feed }] });
     await flush();
     feed.show('Shadow fullscreen.');
     const overlay = document.querySelector('[data-yilin="subtitle"]') as HTMLElement;
 
-    const shadowHost = document.createElement('div');
-    shadowHost.getBoundingClientRect = () => ({ ...RECT, left: 0, top: 0, width: 1920, height: 1080 }) as DOMRect;
-    document.body.append(shadowHost);
-    const sr = shadowHost.attachShadow({ mode: 'open' });
-    sr.append(video());
-    // jsdom's contains() does not cross shadow boundaries; real browsers' does (confirmed against
-    // live MSN) -- place()'s existing containment check relies on that, so match it here.
-    const realContains = shadowHost.contains.bind(shadowHost);
-    shadowHost.contains = ((node: Node) => realContains(node) || sr.contains(node)) as typeof shadowHost.contains;
-    Object.defineProperty(document, 'fullscreenElement', { value: shadowHost, configurable: true });
+    const outerHost = document.createElement('div');
+    outerHost.getBoundingClientRect = () => ({ ...RECT, left: 0, top: 0, width: 1920, height: 1080 }) as DOMRect;
+    document.body.append(outerHost);
+    const outerRoot = outerHost.attachShadow({ mode: 'open' });
+    const innerHost = document.createElement('div');
+    outerRoot.append(innerHost);
+    const innerRoot = innerHost.attachShadow({ mode: 'open' });
+    innerRoot.append(video());
+
+    Object.defineProperty(document, 'fullscreenElement', { value: outerHost, configurable: true });
     document.dispatchEvent(new Event('fullscreenchange'));
     try {
-      expect(overlay.getRootNode()).toBe(sr);
-      expect(overlay.parentNode).toBe(sr);
+      expect(overlay.getRootNode()).toBe(outerRoot);
+      expect(overlay.parentNode).toBe(outerRoot);
       // The sheet must follow it in -- a shadow root sees neither <head>'s styles nor another root's.
-      expect(sr.querySelector('#yilin-subtitle-style')).not.toBeNull();
-      expect(sr.querySelector('#yilin-subtitle-colour')).not.toBeNull();
+      expect(outerRoot.querySelector('#yilin-subtitle-style')).not.toBeNull();
+      expect(outerRoot.querySelector('#yilin-subtitle-colour')).not.toBeNull();
     } finally {
       Object.defineProperty(document, 'fullscreenElement', { value: null, configurable: true });
     }
