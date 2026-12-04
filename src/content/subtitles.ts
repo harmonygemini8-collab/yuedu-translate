@@ -217,6 +217,8 @@ const MAX_WAIT_MS = 800;
 
 /** Smaller than this is a thumbnail preview or a hover autoplay, not something anyone is reading. */
 const MIN_VIDEO_WIDTH = 240;
+/** How long a burst of unrelated document mutations is allowed to settle before the next rescan. */
+const LOOK_DEBOUNCE_MS = 150;
 
 export class SubtitleTranslator {
   private settings: Settings;
@@ -229,6 +231,9 @@ export class SubtitleTranslator {
   private attempted = new Set<string>();
   private active = false;
   private scan: MutationObserver | undefined;
+  /** Shadow roots `scan` already watches, so a re-scan does not re-register the same one every tick. */
+  private watchedRoots = new WeakSet<ShadowRoot>();
+  private lookScheduled: ReturnType<typeof setTimeout> | undefined;
   /** The caption file the player last downloaded, parsed; undefined until one is seen. */
   private captions: { videoId: string; cues: Cue[] } | undefined;
   private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -350,6 +355,11 @@ export class SubtitleTranslator {
     if (this.active) return;
     this.active = true;
     this.ensureStyle();
+    // Players are mounted late and swapped between clips, so one look at start is not enough. Created
+    // before the first look() so that call's own watchShadowRoots() has somewhere to register the
+    // shadow roots already on the page, not just the ones a later mutation happens to reveal.
+    this.scan = new MutationObserver(() => this.scheduleLook());
+    this.scan.observe(this.doc.documentElement, { childList: true, subtree: true });
     this.look();
     // The overlay is placed against the video's box, so anything that moves the box moves it too.
     const view = this.doc.defaultView;
@@ -359,9 +369,6 @@ export class SubtitleTranslator {
     // Safari and players still on the prefixed API fire only this one; without it the overlay keeps
     // the size and position it had in the window after the picture has gone full-screen.
     this.doc.addEventListener('webkitfullscreenchange', this.followSoon);
-    // Players are mounted late and swapped between clips, so one look at start is not enough.
-    this.scan = new MutationObserver(() => this.look());
-    this.scan.observe(this.doc.documentElement, { childList: true, subtree: true });
     // The player's own caption file has every line with its time, which beats reading each line
     // off the screen after it appeared. It is only downloaded when the viewer turns captions on,
     // so if they already were, switching them off and on makes the player fetch it again.
@@ -459,6 +466,8 @@ export class SubtitleTranslator {
   stop(): void {
     this.active = false;
     clearTimeout(this.nudgeTimer);
+    clearTimeout(this.lookScheduled);
+    this.lookScheduled = undefined;
     this.captions = undefined;
     this.doc.defaultView?.removeEventListener('message', this.onCaptionMessage);
     this.scan?.disconnect();
@@ -508,8 +517,46 @@ export class SubtitleTranslator {
     return { active: this.active, videos: this.attached.size, lines: this.translations.size, players };
   }
 
+  /**
+   * `this.scan` only sees mutations in the tree it was told to observe -- shadow DOM does not
+   * forward its own childList changes to an observer sitting outside it, no matter the `subtree`
+   * flag. MSN's vertical video feed swaps the whole player (new `<video>`, new caption container)
+   * entirely inside a shadow root as the viewer scrolls between clips; none of that reached `scan`,
+   * so `look()` never ran again after the first clip and the next one translated only if some
+   * unrelated light-DOM mutation happened to trigger a rescan -- "sometimes it works, sometimes it
+   * doesn't" was this race, not a dropped translation. Each shadow root already found is watched the
+   * same way the document is, so a swap inside it schedules a rescan too.
+   */
+  private watchShadowRoots(): void {
+    if (!this.scan) return;
+    for (const root of collectShadowRoots(this.doc.body)) {
+      if (this.watchedRoots.has(root)) continue;
+      this.watchedRoots.add(root);
+      this.scan.observe(root, { childList: true, subtree: true });
+    }
+  }
+
+  /**
+   * `watchShadowRoots()` walks the whole light DOM looking for shadow roots, which is not cheap on a
+   * page built mostly of custom elements (MSN runs this over hundreds of them). A live page mutates
+   * constantly on its own -- a ticking clock, a live chat counter -- and `scan` fires `look()` on every
+   * one of those; doing the full shadow-root walk on each one visibly slowed live subtitle translation
+   * on Bloomberg down to "sometimes updates, sometimes doesn't" (real regression, caught right after
+   * the fix above shipped). `look()`'s job is discovery, not drawing -- the caption text itself reaches
+   * the screen through each feed's own listener (`onChange` / `cuechange`), never through `scan` -- so
+   * a burst of unrelated mutations only needs to run it once after things settle, not once per mutation.
+   */
+  private scheduleLook(): void {
+    if (this.lookScheduled) return;
+    this.lookScheduled = setTimeout(() => {
+      this.lookScheduled = undefined;
+      this.look();
+    }, LOOK_DEBOUNCE_MS);
+  }
+
   private look(): void {
     if (!this.active) return;
+    this.watchShadowRoots();
     // Building a feed changes the player (hides its captions, switches a track to hidden), so the
     // ones already held are skipped before that happens, not after.
     for (const { video, feed } of (this.options.feeds ?? findFeeds)(this.doc, this.attached)) {

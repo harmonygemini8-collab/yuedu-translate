@@ -301,7 +301,7 @@ describe('subtitle translation (FR-19)', () => {
     document.body.insertAdjacentHTML('beforeend', '<div class="captions-b"></div>');
     const second = fakeFeed([], { live: true, host: document.querySelector('.captions-b')! });
     feeds.push(second);
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 200));
     expect(release).toHaveBeenCalledTimes(1);
 
     // The new feed is the one followed now.
@@ -630,6 +630,48 @@ describe('subtitle translation (FR-19)', () => {
     // own English captions keep showing next to ours.
     const shadowStyle = sr.querySelector('style');
     expect(shadowStyle?.textContent).toContain(CAPTIONS_OFF_ATTR);
+  });
+
+  it('rescans when a player is swapped in entirely inside a shadow root, not only when the light DOM changes (real bug: MSN vertical video feed, 2026-12-04)', async () => {
+    // Real failure: "sometimes it translates, sometimes it doesn't" scrolling between clips in MSN's
+    // vertical video feed. The rescan that finds newly-mounted players is a MutationObserver on the
+    // document; shadow DOM does not forward its own childList changes to an observer outside it, so a
+    // clip swapped in entirely inside a shadow root (new <video>, new caption container) never
+    // triggered a rescan at all -- it only worked when some unrelated light-DOM mutation happened to.
+    const host = document.createElement('div');
+    document.body.append(host);
+    const sr = host.attachShadow({ mode: 'open' });
+    // Empty at first: the only shadow root look() can see when the translator starts.
+    sr.innerHTML = '<div class="player"></div>';
+
+    const subs = translator({ translate: echo('译：'), settings: settings() });
+    await flush();
+    expect(subs.inspect().videos).toBe(0);
+
+    // The clip is swapped in without ever touching anything outside the shadow root.
+    sr.querySelector('.player')!.innerHTML = '<video></video><div class="vjs-text-track-display">Hello there</div>';
+    const shadowVideo = sr.querySelector('video') as HTMLVideoElement;
+    shadowVideo.getBoundingClientRect = () => RECT;
+    await new Promise((r) => setTimeout(r, 200));
+
+    expect(subs.inspect()).toMatchObject({ videos: 1 });
+  });
+
+  it('coalesces a burst of unrelated document mutations into one rescan instead of one per mutation (real regression, 2026-12-04)', async () => {
+    // Real regression: the shadow-root fix above makes every rescan walk the whole light DOM looking
+    // for shadow roots. A live page (Bloomberg) mutates constantly on its own (a ticking clock, a live
+    // counter) with nothing to do with the player, and doing that walk on every single one of those
+    // visibly slowed live subtitle translation down -- caught right after the fix above shipped.
+    const feeds = vi.fn(() => []);
+    translator({ translate: echo('译：'), settings: settings(), feeds });
+    feeds.mockClear(); // only the mutation storm below should be counted
+
+    for (let i = 0; i < 20; i++) document.body.insertAdjacentHTML('beforeend', `<span>tick ${i}</span>`);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(feeds).not.toHaveBeenCalled(); // still settling
+
+    await new Promise((r) => setTimeout(r, 200));
+    expect(feeds).toHaveBeenCalledTimes(1);
   });
 });
 

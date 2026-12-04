@@ -770,3 +770,11 @@ for (const item of parsed.translations ?? []) {
 - **第二个坑，同一病因**：`.vjs-text-track-display` 这类播放器自己画字幕的容器也在 shadow root 里。我们自己的隐藏规则 `[data-yilin-captions-off] { visibility: hidden }` 写在文档 `<head>` 的一个 `<style>` 里（`ensureStyle()`），shadow DOM 的样式封装不让它穿进去——`host.setAttribute(CAPTIONS_OFF_ATTR, '')` 照样执行，只是没有任何规则认这个属性，播放器自己的英文字幕该露还露，和我们画的译文叠在一起。修法与 `renderer.ts` 给译文节点打的补丁同一个套路：新增 `ensureHiddenInShadow(host)`，首次用到某个 shadow root 时往里面插一份只含这一条隐藏规则的 `<style>`；`domFeed()`（播放器自画字幕路径）和 `hidingCaptions()`（真实 `<track>` 但播放器自己也画的路径）都加上这一步。
 - **没有改的部分**：`ensureStyle()` 里第二条"按选择器隐藏、防止播放器重建字幕元素时闪一下"的规则（`:root[data-yilin-hide-captions] :is(...)`）没有同步进 shadow root——这条规则天生需要 `:root`（文档根）去匹配 shadow 内部的元素，CSS 没有办法单纯靠"把同一段文字抄进两个地方"做到跨 shadow 边界的组合选择器，真要做要么改造成每个 shadow root 各自维护一条独立开关、要么换一种不依赖 `:root` 的实现；这条规则本身是防"播放器高频新建字幕元素"的边界情况，MSN 这个视频用的是 video.js 的稳定容器（同一个 `.vjs-text-track-display` 复用，不是每行新建），没有复现过需要它的场景，不做没有证据支撑的改动。
 - **反证流程**：新增用例在 shadow root 里放视频 + `.vjs-text-track-display`（video.js 的真实结构），不覆盖 `feeds` 选项、走真实的 `findFeeds()`；验证去掉 `allVideos()` 这一步，`inspect().videos` 从 1 变回 0（视频整个找不到）；验证去掉两处 `ensureHiddenInShadow()` 调用中的任意一处，`shadowStyle?.textContent` 变成 `undefined`（断言本身因类型不对而报错，等价于"没插进去"）。
+
+## 33. §32 修复自己引入的性能回归：字幕实时翻译"时有时无"又回来了（2026-12-04，`src/content/subtitles.ts`）
+
+§32 刚改完，用户在 Bloomberg 的实时直播字幕上反馈"原来翻译挺好的都变差了，就是译文没有实时显示了"——和 §32 要修的 MSN 症状字面上很像，但这次是 §32 自己造成的新回归，不是同一个 bug 复发（Bloomberg 这条直播没有涉及 shadow DOM）。
+
+- **根因**：`watchShadowRoots()`（找新出现的 shadow root 好去监听）每次调用都要把整个浅层 DOM 走一遍（`collectShadowRoots` 内部是递归的 `querySelectorAll('*')`），而它挂在 `look()` 里——`look()` 原来就是 `this.scan`（监听整个文档 `childList+subtree` 的 `MutationObserver`）每次触发就跑一次。一个像 Bloomberg 这种直播页面，页面自己在不停地抖动（走马灯式的滚动字幕、不断刷新的时间戳、聊天计数……），每一下变动都会让 `scan` 开一次火，于是这趟全树扫描被绑上了页面自身的刷新频率，而不是我们需要的"球场出现新选手就扫一次"。字幕翻译该多快画出来本身没变（走的是每个 feed 自己的 `onChange`/`cuechange`，不经过 `look()`），但主线程被这趟多余的扫描占住，画面上就表现成"有时跟上，有时跟不上"。
+- **修法**：`look()`的发现职责本来就不要求实时——真正要实时的是 feed 自己的回调，不是 `scan`。把 `this.scan` 的回调从直接调 `look()` 改成 `scheduleLook()`：150ms 内的后续触发全部合并成一次，一阵抖动稳定下来后只跑一次全量扫描，`look()` 本身的逻辑一行没动。
+- **反证流程**：写了两条用例。一条让 20 次连续的、和播放器无关的文档变动在 20ms 内发生，验证去掉防抖、`scan` 直接调 `look()` 时 `feeds()` 会被连续调用（不再是合并成一次）；另一条沿用 §32 的 shadow-root 场景，确认防抖窗口内发生的真实"换片"依然能在窗口结束后被发现——防抖不能变成"永远等不到"。
