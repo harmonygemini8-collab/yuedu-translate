@@ -234,6 +234,8 @@ export class SubtitleTranslator {
   /** Shadow roots `scan` already watches, so a re-scan does not re-register the same one every tick. */
   private watchedRoots = new WeakSet<ShadowRoot>();
   private lookScheduled: ReturnType<typeof setTimeout> | undefined;
+  /** Shadow roots that have already gotten their own copy of the subtitle stylesheet (see place()). */
+  private styledRoots = new Set<ShadowRoot>();
   /** The caption file the player last downloaded, parsed; undefined until one is seen. */
   private captions: { videoId: string; cues: Cue[] } | undefined;
   private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -817,7 +819,13 @@ export class SubtitleTranslator {
       overlay.remove();
       return;
     }
-    if (overlay.parentElement !== host) host.append(overlay);
+    // MSN's fullscreen element is itself a shadow host (a custom element two levels up from the
+    // video); it only paints its own shadow tree, so a plain light-DOM append() here is never drawn
+    // -- contains() still reports it as a descendant, but its rendered size is 0x0. Draw inside that
+    // shadow tree instead, with its own copy of the stylesheet (shadow roots do not see <head> either).
+    const target: Element | ShadowRoot = host.shadowRoot ?? host;
+    if (target instanceof ShadowRoot) this.ensureStyleInRoot(target);
+    if (overlay.parentNode !== target) target.append(overlay);
     const pic = this.picture(video);
     // A feed thumbnail autoplaying under the pointer is this small. Drawing there once produced a
     // column one word wide across the page, with the real player's captions untouched.
@@ -850,7 +858,48 @@ export class SubtitleTranslator {
     if (!this.doc.getElementById(STYLE_ID)) {
       const style = this.doc.createElement('style');
       style.id = STYLE_ID;
-      style.textContent = `
+      style.textContent = baseSubtitleCss();
+      (this.doc.head ?? this.doc.documentElement).append(style);
+    }
+    this.applyColours();
+  }
+
+  /**
+   * A fullscreen element that is itself a shadow host (see place()) needs its own copy of both
+   * sheets -- a shadow root sees neither <head>'s styles nor the ones in another shadow root.
+   */
+  private ensureStyleInRoot(root: ShadowRoot): void {
+    if (this.styledRoots.has(root)) return;
+    this.styledRoots.add(root);
+    const style = this.doc.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = baseSubtitleCss();
+    root.append(style);
+    const sheet = this.doc.createElement('style');
+    sheet.id = COLOUR_STYLE_ID;
+    sheet.textContent = colourCss(this.settings);
+    root.append(sheet);
+  }
+
+  /** The translation's own colours (doc/03 FR-19), kept in a second sheet so they can change alone. */
+  private applyColours(): void {
+    if (!this.doc.getElementById(STYLE_ID)) return;
+    let sheet = this.doc.getElementById(COLOUR_STYLE_ID);
+    if (!sheet) {
+      sheet = this.doc.createElement('style');
+      sheet.id = COLOUR_STYLE_ID;
+      (this.doc.head ?? this.doc.documentElement).append(sheet);
+    }
+    sheet.textContent = colourCss(this.settings);
+    for (const root of this.styledRoots) {
+      const s = root.querySelector(`#${COLOUR_STYLE_ID}`);
+      if (s) s.textContent = colourCss(this.settings);
+    }
+  }
+}
+
+function baseSubtitleCss(): string {
+  return `
 .yilin-subtitle {
   position: fixed;
   z-index: 2147483000 !important;
@@ -906,34 +955,22 @@ export class SubtitleTranslator {
    marked would let each new one show for a moment, the original appearing word by word. */
 :root[${PAGE_HIDES_CAPTIONS_ATTR}] :is(${CAPTION_SELECTORS.join(', ')}) { visibility: hidden !important; }
 `;
-      (this.doc.head ?? this.doc.documentElement).append(style);
-    }
-    this.applyColours();
-  }
+}
 
-  /** The translation's own colours (doc/03 FR-19), kept in a second sheet so they can change alone. */
-  private applyColours(): void {
-    if (!this.doc.getElementById(STYLE_ID)) return;
-    let sheet = this.doc.getElementById(COLOUR_STYLE_ID);
-    if (!sheet) {
-      sheet = this.doc.createElement('style');
-      sheet.id = COLOUR_STYLE_ID;
-      (this.doc.head ?? this.doc.documentElement).append(sheet);
-    }
-    // The original sits on the same background as its translation, so the pair reads as one block.
-    // Two classes deep for the same reason the base sheet is (see ensureStyle): inside a player's
-    // own subtree, a single-class selector loses to the player's descendant rules even when the
-    // declaration is !important.
-    sheet.textContent = `
+// The original sits on the same background as its translation, so the pair reads as one block.
+// Two classes deep for the same reason the base sheet is (see baseSubtitleCss): inside a player's
+// own subtree, a single-class selector loses to the player's descendant rules even when the
+// declaration is !important.
+function colourCss(settings: Settings): string {
+  return `
 .yilin-subtitle .yilin-subtitle-source,
 .yilin-subtitle .yilin-subtitle-translation {
-  background: ${this.settings.subtitleBackground} !important;
+  background: ${settings.subtitleBackground} !important;
 }
 .yilin-subtitle .yilin-subtitle-translation {
-  color: ${this.settings.subtitleColor} !important;
+  color: ${settings.subtitleColor} !important;
 }
 `;
-  }
 }
 
 /** Finds the players on the page: real text tracks first, then the ones that draw captions themselves. */
