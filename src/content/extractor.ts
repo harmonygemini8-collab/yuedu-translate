@@ -619,6 +619,18 @@ export function collectShadowRoots(root: ParentNode, out: ShadowRoot[] = []): Sh
 }
 
 /**
+ * Every `<video>` on the page, including ones a site's own player buries inside a shadow root
+ * (MSN's video.js embeds are a real case: `doc.querySelectorAll('video')` alone sees none of them).
+ * Shared by `subtitles.ts` (finding a player to translate) and `video-badge.ts` (finding the video
+ * under the pointer to show the badge over) -- both had this same blind spot independently.
+ */
+export function allVideos(doc: Document): HTMLVideoElement[] {
+  const videos = [...doc.querySelectorAll('video')];
+  for (const root of collectShadowRoots(doc.body)) videos.push(...root.querySelectorAll('video'));
+  return videos;
+}
+
+/**
  * Prefer the page's main content area. Falls back to the whole body when the
  * page has no such landmark or when it holds only a small part of the text.
  */

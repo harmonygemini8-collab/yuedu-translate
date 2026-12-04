@@ -128,4 +128,20 @@ describe('video badge for players we know nothing about (FR-19)', () => {
     move(300, 200);
     expect(host()).toBeNull();
   });
+
+  it('shows over a video buried inside a shadow root (real bug: MSN video.js embeds, 2026-12-04)', () => {
+    // Same blind spot as subtitles.ts's findFeeds() had (and was fixed for): `document.querySelectorAll('video')`
+    // alone never sees a video inside an open shadow root, so on MSN the subtitles translated fine but the
+    // badge that lets the reader toggle it never appeared -- a site-by-site inconsistency the reader noticed.
+    document.body.innerHTML = '';
+    const shadowHost = document.createElement('div');
+    document.body.append(shadowHost);
+    const sr = shadowHost.attachShadow({ mode: 'open' });
+    sr.innerHTML = '<video></video>';
+    sr.querySelector('video')!.getBoundingClientRect = () => RECT;
+
+    make();
+    move(300, 200);
+    expect(host()).not.toBeNull();
+  });
 });

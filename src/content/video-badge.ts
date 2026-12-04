@@ -11,7 +11,7 @@
 
 import { createTranslator, resolveUiLang } from '../shared/i18n';
 import { PANEL_STYLE, brandIcon, buildPanel, swallowEvents, type PanelDeps } from './subtitle-panel';
-import { UI_HOST_ATTR } from './extractor';
+import { UI_HOST_ATTR, allVideos } from './extractor';
 
 export interface VideoBadgeDeps extends PanelDeps {
   doc: Document;
@@ -59,7 +59,7 @@ export function createVideoBadge(deps: VideoBadgeDeps): VideoBadge {
   function videoAt(x: number, y: number): HTMLVideoElement | undefined {
     let best: HTMLVideoElement | undefined;
     let bestArea = 0;
-    for (const video of doc.querySelectorAll('video')) {
+    for (const video of allVideos(doc)) {
       const rect = video.getBoundingClientRect?.();
       if (!rect || rect.width < MIN_VIDEO_WIDTH) continue;
       if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) continue;

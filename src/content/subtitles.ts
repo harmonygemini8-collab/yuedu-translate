@@ -1,7 +1,7 @@
 import { MAX_BATCH_CHARS, MAX_BATCH_SEGMENTS, MAX_SEGMENT_CHARS } from '../shared/messages';
 import type { Settings } from '../shared/settings';
 import type { Translate } from './controller';
-import { collectShadowRoots } from './extractor';
+import { allVideos, collectShadowRoots } from './extractor';
 import { timedFeed, type TimedFeed } from './timed-feed';
 import { parseTimedText, type Cue } from './timedtext';
 
@@ -934,17 +934,6 @@ export class SubtitleTranslator {
 }
 `;
   }
-}
-
-/**
- * Every `<video>` on the page, including ones a site's own player buries inside a shadow root
- * (MSN's video.js embeds are a real case: `doc.querySelectorAll('video')` alone sees none of them,
- * so their captions -- real text tracks included -- never got found at all).
- */
-function allVideos(doc: Document): HTMLVideoElement[] {
-  const videos = [...doc.querySelectorAll('video')];
-  for (const root of collectShadowRoots(doc.body)) videos.push(...root.querySelectorAll('video'));
-  return videos;
 }
 
 /** Finds the players on the page: real text tracks first, then the ones that draw captions themselves. */

@@ -778,3 +778,11 @@ for (const item of parsed.translations ?? []) {
 - **根因**：`watchShadowRoots()`（找新出现的 shadow root 好去监听）每次调用都要把整个浅层 DOM 走一遍（`collectShadowRoots` 内部是递归的 `querySelectorAll('*')`），而它挂在 `look()` 里——`look()` 原来就是 `this.scan`（监听整个文档 `childList+subtree` 的 `MutationObserver`）每次触发就跑一次。一个像 Bloomberg 这种直播页面，页面自己在不停地抖动（走马灯式的滚动字幕、不断刷新的时间戳、聊天计数……），每一下变动都会让 `scan` 开一次火，于是这趟全树扫描被绑上了页面自身的刷新频率，而不是我们需要的"球场出现新选手就扫一次"。字幕翻译该多快画出来本身没变（走的是每个 feed 自己的 `onChange`/`cuechange`，不经过 `look()`），但主线程被这趟多余的扫描占住，画面上就表现成"有时跟上，有时跟不上"。
 - **修法**：`look()`的发现职责本来就不要求实时——真正要实时的是 feed 自己的回调，不是 `scan`。把 `this.scan` 的回调从直接调 `look()` 改成 `scheduleLook()`：150ms 内的后续触发全部合并成一次，一阵抖动稳定下来后只跑一次全量扫描，`look()` 本身的逻辑一行没动。
 - **反证流程**：写了两条用例。一条让 20 次连续的、和播放器无关的文档变动在 20ms 内发生，验证去掉防抖、`scan` 直接调 `look()` 时 `feeds()` 会被连续调用（不再是合并成一次）；另一条沿用 §32 的 shadow-root 场景，确认防抖窗口内发生的真实"换片"依然能在窗口结束后被发现——防抖不能变成"永远等不到"。
+
+## 34. 字幕悬浮球同一个 shadow DOM 盲点，第三处（2026-12-04，`src/content/video-badge.ts`、`src/content/extractor.ts`）
+
+用户发现：Bloomberg 的视频右上角有阅渡的圆形悬浮球（点开能关/开字幕翻译），MSN 那条视频字幕已经翻译正常，却没有这个球——"要一致性呀"。
+
+- **根因**：和 §32 一模一样的盲点，第三次出现在同一类问题上（§32 已经修过 `subtitles.ts` 的 `findFeeds()`/`inspect()`）——`video-badge.ts` 的 `videoAt()` 单独维护了一份 `doc.querySelectorAll('video')`，鼠标/触摸找"悬浮球该对着哪个视频"时同样穿不透 shadow root，MSN 这条视频球自然不出现。字幕翻译和悬浮球是两套独立代码，各自各查了一遍 DOM，各自漏了一次。
+- **修法**：把 `allVideos()` 从 `subtitles.ts` 挪到 `extractor.ts`（`collectShadowRoots` 本来就在那），变成两边共用的导出函数，而不是继续各自维护一份；`video-badge.ts` 的 `videoAt()` 改用它。以后只要再出现第三个需要"找页面上所有视频"的地方，用的是同一份实现，不会第三次漏掉 shadow DOM。
+- **反证流程**：新增用例把视频放进 shadow root，验证指针移到视频上方时球会出现；去掉 `video-badge.ts` 里这一处改动，确认用例变红（球不出现）。
