@@ -613,6 +613,10 @@ describe('subtitle translation (FR-19)', () => {
     try {
       expect(overlay.getRootNode()).toBe(outerRoot);
       expect(overlay.parentNode).toBe(outerRoot);
+      // picture() has the exact same containment check (and the exact same bug, separately) to decide
+      // whether to measure the fullscreen element's own box instead of the <video>'s stale windowed
+      // one (640px, see RECT) -- without it this reads 15px (sized off 640px), not the 1920px picture.
+      expect(overlay.style.getPropertyValue('--yilin-cap')).toBe(`${15 + (1920 - 350) * 0.0131}px`);
       // The sheet must follow it in -- a shadow root sees neither <head>'s styles nor another root's.
       expect(outerRoot.querySelector('#yilin-subtitle-style')).not.toBeNull();
       expect(outerRoot.querySelector('#yilin-subtitle-colour')).not.toBeNull();

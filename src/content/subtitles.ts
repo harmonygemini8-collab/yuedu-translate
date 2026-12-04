@@ -795,8 +795,10 @@ export class SubtitleTranslator {
     const doc = this.doc as Document & { webkitFullscreenElement?: Element | null };
     const full = doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
     // Only for the video that is actually in there: every other player on the page would otherwise
-    // be handed the screen's geometry and draw its captions in the same spot.
-    const outer = full?.contains(video) ? full.getBoundingClientRect?.() : undefined;
+    // be handed the screen's geometry and draw its captions in the same spot. `.contains()` cannot
+    // tell that for a video nested in the fullscreen element's own shadow tree (see place()), so a
+    // shadow-DOM player (MSN) fell through to the stale windowed <video> box here too.
+    const outer = full && containsAcrossShadow(full, video) ? full.getBoundingClientRect?.() : undefined;
     const box = outer && outer.width > rect.width ? outer : rect;
     const ratio = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 0;
     if (!ratio || !box.width || !box.height) return { left: box.left, top: box.top, width: box.width, height: box.height };
