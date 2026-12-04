@@ -554,6 +554,20 @@ describe('subtitle translation (FR-19)', () => {
     // in getComputedStyle, so a live assertion would pass against the broken sheet too.
   });
 
+  it('forces its own compositor layer, which a hardware-decoded <video> otherwise paints over (real bug: MSN, 2026-12-04)', async () => {
+    // Confirmed live with elementFromPoint() at the caption's own on-screen coordinates: MSN's
+    // video.js <video class="vjs-tech"> painted on top of the overlay despite its z-index being
+    // astronomically higher -- a known Chrome quirk where a hardware-decoded <video> can bypass
+    // normal document paint order unless the sibling drawing over it has a compositor layer of its
+    // own. jsdom cannot exercise real compositing, so this only pins the rule existing, not the pixels.
+    const feed = fakeFeed(['Layered.']);
+    translator({ translate: echo('分层'), settings: settings(), feeds: () => [{ video: video(), feed }] });
+    await flush();
+    feed.show('Layered.');
+    const sheet = document.getElementById('yilin-subtitle-style')!.textContent!;
+    expect(sheet).toMatch(/\.yilin-subtitle\s*\{[^}]*transform:\s*translateZ\(0\)[^;]*!important/);
+  });
+
   it('draws only the fullscreen player, not every player on the page', async () => {
     // A news page runs several players at once. Fullscreen moves every drawn overlay into the
     // fullscreen element, and each one measures that same element, so they all land in one spot --

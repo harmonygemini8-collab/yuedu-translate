@@ -932,6 +932,13 @@ function baseSubtitleCss(): string {
   padding: 0 2% !important;
   box-sizing: border-box !important;
   text-align: center !important;
+  /* A hardware-decoded <video> (confirmed live: MSN's video.js .vjs-tech) can paint above a sibling
+     with a higher z-index regardless of document stacking order -- a known Chrome compositing quirk,
+     not something CSS alone resolves. Forcing this onto its own compositor layer is the standard fix:
+     once it is a layer of its own, it is ordered by z-index against the video's layer like anything
+     else, instead of being painted underneath by the video's own hardware fast path. */
+  transform: translateZ(0) !important;
+  will-change: transform !important;
   /* The overlay's width is set to the video's own width (see place()), so making it a query
      container lets the caption font scale with the PICTURE, not the viewport. A vw-based size was
      nearly constant between windowed and fullscreen on a maximised browser, so the text looked too
