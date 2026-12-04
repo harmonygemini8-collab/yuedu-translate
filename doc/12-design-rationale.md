@@ -758,3 +758,15 @@ for (const item of parsed.translations ?? []) {
 - **`billed()` 本来就没法区分"畸形回复"和"真的超时/挂了"**：`server/app.ts` 的 `catch` 分支注释写得很清楚——除了供应商明确返回的 HTTP 错误状态码，其余失败一律按估算收费（`settleUser(charged)`），因为无法判断钱是不是已经花出去了。这个行为本身不是 bug，不用改；需要改的是不该让"模型答案有一条坏数据"升级成一次"失败"。
 - **修法：抽出共用的 `parseTranslations`**（`server/providers/openai.ts`），`translations` 不是数组就直接返回空 Map，数组里每一项先判断是不是非 null 的对象，再取 `id`/`text`——其余三个供应商文件原地的循环全部替换成调用它。四个供应商现在共享同一套防御逻辑，不再各自维护一份容易漏改的复制代码。
 - **反证流程**：先写了一条新用例，让 `reply([null, { id: 'a', text: 'A' }, 'oops', { text: 'no id' }])` 喂给 `createQwenPremiumProvider`，断言正常返回 `{a: 'A'}`；临时把 `qwen-premium.ts` 改回旧的内联循环重跑这一条，确认报出一模一样的 `TypeError: Cannot read properties of null (reading 'id')`，再恢复成 `parseTranslations`。
+
+（§31 是服务端 SiliconFlow provider 的修复，`server/` 整体不在这个公开仓库里，故跳过。）
+
+## 32. 视频字幕翻译不认影子 DOM 里的播放器（2026-12-04，`src/content/subtitles.ts`）
+
+用户截图：MSN 一个 "Fluctus" 自制播放器的视频，CC 字幕按钮开着（"Auto generated"），画面上有英文字幕，但完全没有译文——和此前 §27/§28 修的"MSN 的 Shadow DOM"问题是同一类站点、不同的坑。用built-in 浏览器现场打开同一条 MSN 视频链接排查：`document.querySelector('video')` 在顶层文档里查不到任何视频，视频和它的字幕容器（video.js 渲染出的 `.vjs-text-track-display`）都在一层开放的 shadow root 里。
+
+- **根因**：`subtitles.ts` 的 `findFeeds()`（找页面上所有播放器的入口函数）和 `inspect()`（调试用的状态汇报）都是直接 `doc.querySelectorAll('video')`，和 `extractor.ts`/`selection.ts` 早先修过的那两个 bug 一模一样的遗漏——不会穿透 shadow boundary，所以视频整个"不存在"，连带它可能有的真实 `<track>` 一起漏掉，字幕翻译在这类站点上完全不会启动。
+- **修法**：新增 `allVideos(doc)`，复用 `extractor.ts` 已有的 `collectShadowRoots`，把每个开放 shadow root 里的 `<video>` 也收进来；`findFeeds()`/`inspect()` 都改用它。
+- **第二个坑，同一病因**：`.vjs-text-track-display` 这类播放器自己画字幕的容器也在 shadow root 里。我们自己的隐藏规则 `[data-yilin-captions-off] { visibility: hidden }` 写在文档 `<head>` 的一个 `<style>` 里（`ensureStyle()`），shadow DOM 的样式封装不让它穿进去——`host.setAttribute(CAPTIONS_OFF_ATTR, '')` 照样执行，只是没有任何规则认这个属性，播放器自己的英文字幕该露还露，和我们画的译文叠在一起。修法与 `renderer.ts` 给译文节点打的补丁同一个套路：新增 `ensureHiddenInShadow(host)`，首次用到某个 shadow root 时往里面插一份只含这一条隐藏规则的 `<style>`；`domFeed()`（播放器自画字幕路径）和 `hidingCaptions()`（真实 `<track>` 但播放器自己也画的路径）都加上这一步。
+- **没有改的部分**：`ensureStyle()` 里第二条"按选择器隐藏、防止播放器重建字幕元素时闪一下"的规则（`:root[data-yilin-hide-captions] :is(...)`）没有同步进 shadow root——这条规则天生需要 `:root`（文档根）去匹配 shadow 内部的元素，CSS 没有办法单纯靠"把同一段文字抄进两个地方"做到跨 shadow 边界的组合选择器，真要做要么改造成每个 shadow root 各自维护一条独立开关、要么换一种不依赖 `:root` 的实现；这条规则本身是防"播放器高频新建字幕元素"的边界情况，MSN 这个视频用的是 video.js 的稳定容器（同一个 `.vjs-text-track-display` 复用，不是每行新建），没有复现过需要它的场景，不做没有证据支撑的改动。
+- **反证流程**：新增用例在 shadow root 里放视频 + `.vjs-text-track-display`（video.js 的真实结构），不覆盖 `feeds` 选项、走真实的 `findFeeds()`；验证去掉 `allVideos()` 这一步，`inspect().videos` 从 1 变回 0（视频整个找不到）；验证去掉两处 `ensureHiddenInShadow()` 调用中的任意一处，`shadowStyle?.textContent` 变成 `undefined`（断言本身因类型不对而报错，等价于"没插进去"）。

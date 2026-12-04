@@ -1,6 +1,7 @@
 import { MAX_BATCH_CHARS, MAX_BATCH_SEGMENTS, MAX_SEGMENT_CHARS } from '../shared/messages';
 import type { Settings } from '../shared/settings';
 import type { Translate } from './controller';
+import { collectShadowRoots } from './extractor';
 import { timedFeed, type TimedFeed } from './timed-feed';
 import { parseTimedText, type Cue } from './timedtext';
 
@@ -114,6 +115,7 @@ export function domFeed(host: Element): CueFeed {
   let observer: MutationObserver | undefined;
   // We draw the original ourselves, right above the translation and movable with it. Leaving the
   // player's own caption visible would show the same sentence twice, in two places.
+  ensureHiddenInShadow(host);
   host.setAttribute(CAPTIONS_OFF_ATTR, '');
   const read = () => {
     // Players put each caption line in its own element; plain textContent glues the last word of
@@ -489,7 +491,7 @@ export class SubtitleTranslator {
     lines: number;
     players: { width: number; source: 'track' | 'captions' | 'none'; attached: boolean }[];
   } {
-    const players = [...this.doc.querySelectorAll('video')].map((video) => {
+    const players = allVideos(this.doc).map((video) => {
       const tracks = video.textTracks;
       let hasTrack = false;
       for (let i = 0; i < (tracks?.length ?? 0); i++) {
@@ -887,10 +889,21 @@ export class SubtitleTranslator {
   }
 }
 
+/**
+ * Every `<video>` on the page, including ones a site's own player buries inside a shadow root
+ * (MSN's video.js embeds are a real case: `doc.querySelectorAll('video')` alone sees none of them,
+ * so their captions -- real text tracks included -- never got found at all).
+ */
+function allVideos(doc: Document): HTMLVideoElement[] {
+  const videos = [...doc.querySelectorAll('video')];
+  for (const root of collectShadowRoots(doc.body)) videos.push(...root.querySelectorAll('video'));
+  return videos;
+}
+
 /** Finds the players on the page: real text tracks first, then the ones that draw captions themselves. */
 function findFeeds(doc: Document, skip?: ReadonlyMap<HTMLVideoElement, unknown>): { video: HTMLVideoElement; feed: CueFeed }[] {
   const found: { video: HTMLVideoElement; feed: CueFeed }[] = [];
-  for (const video of doc.querySelectorAll('video')) {
+  for (const video of allVideos(doc)) {
     if (skip?.has(video)) continue;
     // Reading a thumbnail preview would hide a real player's captions somewhere off screen.
     if ((video.getBoundingClientRect?.().width ?? 0) < MIN_VIDEO_WIDTH) continue;
@@ -914,8 +927,29 @@ function findFeeds(doc: Document, skip?: ReadonlyMap<HTMLVideoElement, unknown>)
   return found;
 }
 
+const SHADOW_HIDE_STYLE_ID = 'yilin-subtitle-hide-style';
+
+/**
+ * The `[CAPTIONS_OFF_ATTR]` rule lives in a `<style>` appended to the document's own `<head>`
+ * (`ensureStyle()`), which a shadow root's style encapsulation does not let in -- MSN's video.js
+ * embeds put both the video and its caption container inside a shadow root, so without this the
+ * attribute gets set but the player's own English captions keep showing right under ours. Mirrors
+ * the same fix `renderer.ts` already has for the translation overlay's own styling.
+ */
+function ensureHiddenInShadow(host: Element): void {
+  const root = host.getRootNode();
+  if (root === host.ownerDocument) return;
+  const sr = root as ShadowRoot;
+  if (sr.querySelector(`#${SHADOW_HIDE_STYLE_ID}`)) return;
+  const style = host.ownerDocument.createElement('style');
+  style.id = SHADOW_HIDE_STYLE_ID;
+  style.textContent = `[${CAPTIONS_OFF_ATTR}] { visibility: hidden !important; }`;
+  sr.append(style);
+}
+
 /** Keeps a player's own caption container out of sight for as long as we are drawing. */
 function hidingCaptions(feed: CueFeed, host: Element): CueFeed {
+  ensureHiddenInShadow(host);
   host.setAttribute(CAPTIONS_OFF_ATTR, '');
   return {
     ...feed,

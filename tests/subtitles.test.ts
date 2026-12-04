@@ -607,6 +607,30 @@ describe('subtitle translation (FR-19)', () => {
     expect(feed.released).toBe(true);
     expect(subs.inspect().videos).toBe(0);
   });
+
+  it('finds a player and hides its own captions when both live inside a shadow root (real bug: MSN video.js embeds, 2026-12-04)', async () => {
+    // Real failure: a video.js embed's <video> and its ".vjs-text-track-display" caption container
+    // were both inside an open shadow root. `document.querySelectorAll('video')` alone never sees
+    // them -- findFeeds() found no player at all, so the video was never translated.
+    const host = document.createElement('div');
+    document.body.append(host);
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = '<div class="player"><video></video><div class="vjs-text-track-display">Hello there</div></div>';
+    const shadowVideo = sr.querySelector('video') as HTMLVideoElement;
+    shadowVideo.getBoundingClientRect = () => RECT;
+
+    const subs = translator({ translate: echo('译：'), settings: settings() });
+    await flush();
+
+    expect(subs.inspect()).toMatchObject({ videos: 1 });
+    const capHost = sr.querySelector('.vjs-text-track-display')!;
+    expect(capHost.hasAttribute(CAPTIONS_OFF_ATTR)).toBe(true);
+    // The hiding rule lives in a document <head> stylesheet, which shadow encapsulation keeps out of
+    // the shadow root; without a copy inside it, the attribute above does nothing and the player's
+    // own English captions keep showing next to ours.
+    const shadowStyle = sr.querySelector('style');
+    expect(shadowStyle?.textContent).toContain(CAPTIONS_OFF_ATTR);
+  });
 });
 
 describe('reading a player', () => {
