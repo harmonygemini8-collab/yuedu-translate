@@ -236,6 +236,8 @@ export class SubtitleTranslator {
   private lookScheduled: ReturnType<typeof setTimeout> | undefined;
   /** Shadow roots that have already gotten their own copy of the subtitle stylesheet (see place()). */
   private styledRoots = new Set<ShadowRoot>();
+  /** The fullscreen element the overlay's top-layer entry was opened against (see openTopLayer()). */
+  private topLayerFor: Element | null = null;
   /** The caption file the player last downloaded, parsed; undefined until one is seen. */
   private captions: { videoId: string; cues: Cue[] } | undefined;
   private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -813,7 +815,7 @@ export class SubtitleTranslator {
    * overlay moves in there.
    */
   private place(video: HTMLVideoElement, overlay: HTMLElement): void {
-    const host = this.doc.fullscreenElement ?? this.doc.body;
+    const full = this.doc.fullscreenElement;
     // A news page runs several players at once. While one of them is fullscreen it is the only
     // picture on screen, so the others' captions have no place to be: left drawn, they are moved
     // into the fullscreen element along with everything else and stack on top of its own captions.
@@ -822,10 +824,18 @@ export class SubtitleTranslator {
     // own shadow-root children). MSN nests the video two shadow levels under the fullscreen element,
     // so the plain `.contains()` this used to be always read false there and removed the overlay
     // before place() got anywhere near drawing it.
-    if (this.doc.fullscreenElement && !containsAcrossShadow(this.doc.fullscreenElement, video)) {
+    if (full && !containsAcrossShadow(full, video)) {
       overlay.remove();
       return;
     }
+    // The top layer is drawn above the fullscreen element, so when the browser has it the overlay
+    // does not have to move into the player's subtree at all -- it stays in <body> and is put in the
+    // top layer as a manual popover. That is what finally beat MSN's player: every DOM-side fact
+    // about the overlay was already right in there (own shadow root, right box, z-index 2147483000)
+    // and the hardware-decoded <video> still painted over it, which no z-index or compositor-layer
+    // trick inside the same stacking context can fix. The top layer is not in that contest at all.
+    const top = !!full && typeof overlay.showPopover === 'function';
+    const host = top ? this.doc.body : (full ?? this.doc.body);
     // MSN's fullscreen element is itself a shadow host (a custom element two levels up from the
     // video); it only paints its own shadow tree, so a plain light-DOM append() here is never drawn
     // -- contains() still reports it as a descendant, but its rendered size is 0x0. Draw inside that
@@ -836,6 +846,9 @@ export class SubtitleTranslator {
     if (target instanceof HTMLVideoElement) target = (target.parentNode as Element | ShadowRoot | null) ?? target;
     if (target instanceof ShadowRoot) this.ensureStyleInRoot(target);
     if (overlay.parentNode !== target) target.append(overlay);
+    // After the append: moving an open popover closes it again.
+    if (top && full) this.openTopLayer(overlay, full);
+    else this.closeTopLayer(overlay);
     const pic = this.picture(video);
     // A feed thumbnail autoplaying under the pointer is this small. Drawing there once produced a
     // column one word wide across the page, with the real player's captions untouched.
@@ -862,6 +875,39 @@ export class SubtitleTranslator {
     overlay.style.setProperty('--yilin-cap', `${cap}px`);
     // The original reads as the quieter of the pair, and never below the size it stops being legible.
     overlay.style.setProperty('--yilin-cap-src', `${Math.max(13, cap * 0.8)}px`);
+  }
+
+  /**
+   * Puts the overlay in the top layer, above the fullscreen element, as a `manual` popover -- manual
+   * because the auto kind is light-dismissed by the next click and the viewer clicks the picture to
+   * pause. Entries are stacked in the order they were opened, so an overlay still open from an
+   * earlier fullscreen session would sit UNDER the new fullscreen element: it is re-opened whenever
+   * the fullscreen element changes. `[popover]` is `display:none` until shown, so a failed
+   * showPopover() has to take the attribute back off or the captions vanish entirely.
+   */
+  private openTopLayer(overlay: HTMLElement, full: Element): void {
+    const stale = this.topLayerFor !== full;
+    this.topLayerFor = full;
+    try {
+      const open = overlay.matches(':popover-open');
+      if (open && !stale) return;
+      if (open) overlay.hidePopover();
+      overlay.setAttribute('popover', 'manual');
+      overlay.showPopover();
+    } catch {
+      overlay.removeAttribute('popover');
+    }
+  }
+
+  private closeTopLayer(overlay: HTMLElement): void {
+    this.topLayerFor = null;
+    if (!overlay.hasAttribute('popover')) return;
+    try {
+      if (overlay.matches(':popover-open')) overlay.hidePopover();
+    } catch {
+      /* already closed, or the browser has no popover support to close it with */
+    }
+    overlay.removeAttribute('popover');
   }
 
   private ensureStyle(): void {
@@ -932,6 +978,15 @@ function baseSubtitleCss(): string {
   padding: 0 2% !important;
   box-sizing: border-box !important;
   text-align: center !important;
+  /* In fullscreen the overlay is shown as a popover, to get into the top layer (see openTopLayer()).
+     The UA stylesheet then gives [popover] a border, a padding, an opaque background and inset:0.
+     inset here is deliberately NOT !important: it only has to outrank the UA sheet, and !important
+     here would beat place()'s own inline left/top and park the captions in the corner. */
+  inset: auto;
+  border: 0 !important;
+  background: none !important;
+  color: inherit !important;
+  overflow: visible !important;
   /* A hardware-decoded <video> (confirmed live: MSN's video.js .vjs-tech) can paint above a sibling
      with a higher z-index regardless of document stacking order -- a known Chrome compositing quirk,
      not something CSS alone resolves. Forcing this onto its own compositor layer is the standard fix:

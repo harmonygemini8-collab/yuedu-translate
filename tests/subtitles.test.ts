@@ -38,6 +38,38 @@ const overlayText = () => [...document.querySelectorAll('[data-yilin="subtitle"]
 const translationShown = () => document.querySelector('.yilin-subtitle-translation')?.textContent;
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
+/**
+ * jsdom has no popover support at all, so the top-layer path is unreachable without this: it stands
+ * in for showPopover/hidePopover and the `:popover-open` selector, and records the calls.
+ */
+function fakePopover() {
+  const open = new WeakSet<Element>();
+  const reopens: string[] = [];
+  const proto = HTMLElement.prototype as unknown as Record<string, unknown>;
+  const realMatches = Element.prototype.matches;
+  proto.showPopover = function (this: HTMLElement) {
+    if (open.has(this)) throw new Error('InvalidStateError');
+    open.add(this);
+    reopens.push('show');
+  };
+  proto.hidePopover = function (this: HTMLElement) {
+    open.delete(this);
+    reopens.push('hide');
+  };
+  Element.prototype.matches = function (this: Element, selector: string) {
+    return selector === ':popover-open' ? open.has(this) : realMatches.call(this, selector);
+  };
+  return {
+    reopens,
+    isOpen: (el: Element) => open.has(el),
+    restore() {
+      delete proto.showPopover;
+      delete proto.hidePopover;
+      Element.prototype.matches = realMatches;
+    },
+  };
+}
+
 const live: SubtitleTranslator[] = [];
 /** Every translator is stopped afterwards: a running one keeps observing the document. */
 function translator(options: ConstructorParameters<typeof SubtitleTranslator>[1]) {
@@ -661,6 +693,60 @@ describe('subtitle translation (FR-19)', () => {
       expect(overlay.parentNode).not.toBe(video());
     } finally {
       Object.defineProperty(document, 'fullscreenElement', { value: null, configurable: true });
+    }
+  });
+
+  it('puts the overlay in the top layer in fullscreen, where a hardware-decoded video cannot paint over it', async () => {
+    // The MSN bug that none of the fixes above reached: inside the player's subtree every DOM-side
+    // fact about the overlay was already correct (right shadow root, right box, z-index 2147483000)
+    // and the hardware-decoded <video> still painted on top of it -- a Chrome compositing behaviour
+    // that no z-index or own-compositor-layer trick within the same stacking context resolves
+    // (translateZ(0) on the overlay and a filter on the <video> were both tried live, neither
+    // worked). The top layer is drawn above the fullscreen element and is not in that contest, so
+    // the overlay stays in <body> and gets there as a manual popover instead.
+    const popover = fakePopover();
+    const feed = fakeFeed(['Top layer.']);
+    translator({ translate: echo('顶层'), settings: settings(), feeds: () => [{ video: video(), feed }] });
+    await flush();
+    feed.show('Top layer.');
+    const overlay = document.querySelector('[data-yilin="subtitle"]') as HTMLElement;
+
+    const v = video();
+    const shell = document.createElement('div');
+    shell.getBoundingClientRect = () => ({ ...RECT, left: 0, top: 0, width: 1920, height: 1080 }) as DOMRect;
+    document.body.append(shell);
+    shell.attachShadow({ mode: 'open' }).append(v);
+
+    try {
+      Object.defineProperty(document, 'fullscreenElement', { value: shell, configurable: true });
+      document.dispatchEvent(new Event('fullscreenchange'));
+      // Not moved into the player at all -- the top layer makes that unnecessary.
+      expect(overlay.parentNode).toBe(document.body);
+      expect(overlay.getAttribute('popover')).toBe('manual');
+      expect(popover.isOpen(overlay)).toBe(true);
+      // Still sized and placed off the 1920px picture, not the stale 640px <video> box (see RECT).
+      expect(overlay.style.position).toBe('fixed');
+      expect(overlay.style.getPropertyValue('--yilin-cap')).toBe(`${15 + (1920 - 350) * 0.0131}px`);
+
+      // Top-layer entries stack in the order they were opened, so an entry left over from an earlier
+      // fullscreen session would sit UNDER the new fullscreen element: it has to be re-opened.
+      const second = document.createElement('div');
+      second.getBoundingClientRect = () => ({ ...RECT, left: 0, top: 0, width: 1920, height: 1080 }) as DOMRect;
+      document.body.append(second);
+      second.attachShadow({ mode: 'open' }).append(v);
+      popover.reopens.length = 0;
+      Object.defineProperty(document, 'fullscreenElement', { value: second, configurable: true });
+      document.dispatchEvent(new Event('fullscreenchange'));
+      expect(popover.reopens).toEqual(['hide', 'show']);
+
+      // Leaving fullscreen takes it back out, so it is not drawn above the rest of the page.
+      Object.defineProperty(document, 'fullscreenElement', { value: null, configurable: true });
+      document.dispatchEvent(new Event('fullscreenchange'));
+      expect(overlay.hasAttribute('popover')).toBe(false);
+      expect(popover.isOpen(overlay)).toBe(false);
+    } finally {
+      Object.defineProperty(document, 'fullscreenElement', { value: null, configurable: true });
+      popover.restore();
     }
   });
 

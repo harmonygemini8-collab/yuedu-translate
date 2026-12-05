@@ -816,3 +816,11 @@ for (const item of parsed.translations ?? []) {
   - **已经排除的可能性**：DOM 结构不对（已验证字幕条确实在正确的 shadow root 里）；尺寸/位置算错（`--yilin-cap`、`getBoundingClientRect()` 都对得上全屏画面尺寸）；`z-index`/`transform`/`opacity`/`visibility` 计算样式不对（挨个读过，都正常）；缺合成层（已经强制 `translateZ(0)`，没用）；常见的"硬件覆盖层吃掉 z-index"绕过手法（`filter` 技巧试过，没用）。
   - **没有验证的方向（下次排查可以从这几个入手）**：① 换一种渲染路径——改用浏览器原生 `<track>`/`::cue` 渲染字幕（保证和视频走同一条渲染管线，但只能单行文本、样式自由度低，双语对照的双行结构需要另想办法）；② `chrome://flags` 里关闭视频硬件覆盖层相关的开关（如果用户愿意在自己机器上试，能快速确认是不是这类底层开关导致的）；③ 直接问这台机器/这个 Chrome 版本是不是有什么特殊的视频加速配置。
   - **决定**：用户明确要求"没解决，先记录，推送到仓库"——暂停继续排查，代码保留已经做对的部分（§35 的 shadow DOM 修复、`containsAcrossShadow()`、`translateZ(0)`，这些对非全屏、对其他播放器、以及这个播放器"字幕条真实存在于正确位置"这件事本身都是正确且有价值的修复，只是这一个播放器在真全屏状态下仍然看不见，原因未明），不作进一步代码改动。
+
+- **换机制：不跟 `<video>` 比 z-index，直接进顶层（top layer）（2026-12-05）**：上面那串排查的共同前提是"字幕条和 `<video>` 在同一棵渲染树里比画顺序"——既然在这个前提下所有办法都失效（`z-index: 2147483000`、`translateZ(0)` 独立合成层、给 `<video>` 加 `filter` 退出硬件直通，全试过），那就换掉这个前提本身。浏览器的**顶层（top layer）**是画在全屏元素之上的独立层：全屏元素进入顶层，之后打开的 popover 也进入顶层并按打开顺序叠在它上面，完全不参与文档里的层叠上下文竞争。所以 `place()` 在全屏时不再把字幕条搬进播放器子树，而是让它留在 `<body>` 里、以 `popover="manual"` 调 `showPopover()` 进顶层。顺带把一整类问题都绕掉了：不用再找该 append 到哪个 shadow root、不用再往 shadow root 里补样式表、不用再躲播放器自己的 CSS 和 `transform` 祖先。几个必须踩准的细节：
+  - 用 `manual` 而不是 `auto`：`auto` 会被下一次点击 light-dismiss，而观众点画面就是为了暂停，字幕会跟着消失。
+  - 顶层条目按打开顺序叠放，所以上一次全屏留下的条目会压在**新的**全屏元素底下——记下 `topLayerFor`，全屏元素一变就先 `hidePopover()` 再 `showPopover()` 重新入栈。
+  - `[popover]` 在未 show 之前是 `display: none`，所以 `showPopover()` 一旦抛错（元素没进文档、浏览器不支持）必须把属性摘掉，否则字幕条直接消失——比原来的问题更糟。
+  - UA 样式表给 `[popover]` 加了边框、内边距、不透明背景和 `inset: 0`，都要盖掉；但 `inset` 这一条**故意不加 `!important`**：它只需要赢过 UA 样式表，加了 `!important` 反而会盖掉 `place()` 自己写的行内 `left`/`top`，字幕条会被挪到角落。
+  - 退出全屏要 `hidePopover()` 并摘掉属性，否则字幕条会一直画在整个页面之上。
+  - 能力检测 `typeof overlay.showPopover === 'function'`：没有 popover 的浏览器（以及 jsdom）仍走原来搬进全屏元素子树的那条路，所以上面几条 shadow DOM 修复都还是必要的、不是死代码。jsdom 完全没有 popover 支持，测试里用 `fakePopover()` 顶替 `showPopover`/`hidePopover` 和 `:popover-open` 选择器才能覆盖这条路径。
