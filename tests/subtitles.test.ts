@@ -568,6 +568,54 @@ describe('subtitle translation (FR-19)', () => {
     }
   });
 
+  it('drags from where the captions are drawn when the top layer takes no pointer events', async () => {
+    // Real bug (MSN, fullscreen, 2026-12-05). In the top layer the captions are drawn over the
+    // fullscreen video and take no pointer events at all: measured live, a press in the middle of
+    // the overlay's own box reported the <video> underneath as the target, with the overlay nowhere
+    // in the composed path -- true both with the overlay in <body> and with it inside the
+    // fullscreen element's subtree. For this player, painted-above and hit-testable are mutually
+    // exclusive, so in the top layer the press is matched against the overlay's box instead.
+    const popover = fakePopover();
+    const feed = fakeFeed(['Drag me.']);
+    translator({ translate: echo('拖我'), settings: settings(), feeds: () => [{ video: video(), feed }] });
+    await flush();
+    feed.show('Drag me.');
+    const overlay = document.querySelector('[data-yilin="subtitle"]') as HTMLElement;
+
+    const v = video();
+    const shell = document.createElement('div');
+    shell.getBoundingClientRect = () => ({ ...RECT, left: 0, top: 0, width: 1920, height: 1080 }) as DOMRect;
+    document.body.append(shell);
+    shell.attachShadow({ mode: 'open' }).append(v);
+    // Where place() draws it: the full picture width, just above the player's control bar.
+    overlay.getBoundingClientRect = () => ({ ...RECT, left: 0, top: 1080 * 0.74, width: 1920, height: 80, right: 1920, bottom: 1080 * 0.74 + 80 }) as DOMRect;
+
+    try {
+      Object.defineProperty(document, 'fullscreenElement', { value: shell, configurable: true });
+      document.dispatchEvent(new Event('fullscreenchange'));
+      expect(popover.isOpen(overlay)).toBe(true);
+
+      // Dispatched on the <video>, exactly as the browser reports it: the overlay is not in the
+      // path at all, only the coordinates say the press landed on the captions.
+      const press = (type: string, x: number, y: number) =>
+        v.dispatchEvent(Object.assign(new Event(type, { bubbles: true, composed: true, cancelable: true }), { pointerId: 7, clientX: x, clientY: y }));
+      press('pointerdown', 900, 1080 * 0.74 + 40);
+      press('pointermove', 960, 1080 * 0.74 + 90);
+      expect(overlay.style.left).toBe(`${1920 * (60 / 1920)}px`);
+      expect(overlay.style.top).toBe(`${1080 * (0.74 + 50 / 1080)}px`);
+
+      // Outside the box it is the player's press, not ours: the viewer is clicking the picture.
+      press('pointerup', 960, 1080 * 0.74 + 90);
+      const before = overlay.style.left;
+      press('pointerdown', 900, 100);
+      press('pointermove', 400, 100);
+      expect(overlay.style.left).toBe(before);
+    } finally {
+      Object.defineProperty(document, 'fullscreenElement', { value: null, configurable: true });
+      popover.restore();
+    }
+  });
+
   it('sizes and places the captions from the picture when the player goes fullscreen', async () => {
     // The regression this pins: players fullscreen a container and leave the <video> box at its
     // windowed size (Bloomberg's reads ~300px with the video filling the screen). Measuring that

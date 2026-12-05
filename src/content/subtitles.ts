@@ -766,7 +766,22 @@ export class SubtitleTranslator {
     // the overlay can be inside a player's shadow tree (see place()), and `event.target` is then
     // retargeted to the shadow host.
     const root: EventTarget = this.doc.defaultView ?? this.doc;
-    const mine = (event: Event) => event.composedPath?.().includes(overlay) ?? event.target === overlay;
+    const mine = (event: Event) => {
+      if (event.composedPath?.().includes(overlay) ?? event.target === overlay) return true;
+      // In the top layer the overlay is drawn over the fullscreen video but takes no pointer events
+      // at all: confirmed live on MSN, a press in the middle of its box reports the <video> under
+      // it as the target and the overlay is nowhere in the composed path, whether the overlay sits
+      // in <body> or inside the fullscreen element's own subtree. Chrome scopes hit testing in
+      // fullscreen to that subtree, and the top layer hoists an element out of it again -- for this
+      // player, being painted above the video and being hit-testable are mutually exclusive.
+      // So in the top layer, and only there, the press is matched by geometry instead: the overlay
+      // is exactly where it is drawn, and the box it draws in is the one the viewer aims at.
+      if (!overlay.isConnected || !this.inTopLayer(overlay)) return false;
+      const pointer = event as PointerEvent;
+      const box = overlay.getBoundingClientRect?.();
+      if (!box?.width) return false;
+      return pointer.clientX >= box.left && pointer.clientX <= box.right && pointer.clientY >= box.top && pointer.clientY <= box.bottom;
+    };
     const onDown = (event: Event) => {
       const pointer = event as PointerEvent;
       if (!mine(event)) return;
@@ -925,6 +940,16 @@ export class SubtitleTranslator {
       overlay.showPopover();
     } catch {
       overlay.removeAttribute('popover');
+    }
+  }
+
+  /** Whether the overlay is currently an open popover, i.e. drawn in the top layer. */
+  private inTopLayer(overlay: HTMLElement): boolean {
+    if (!overlay.hasAttribute('popover')) return false;
+    try {
+      return overlay.matches(':popover-open');
+    } catch {
+      return false;
     }
   }
 
