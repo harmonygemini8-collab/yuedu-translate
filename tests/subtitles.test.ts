@@ -534,6 +534,40 @@ describe('subtitle translation (FR-19)', () => {
     expect(saved.at(-1)).toEqual({ x: 0, y: 0 });
   });
 
+  it('stays draggable under a player that swallows the press in the capture phase', async () => {
+    // Real bug (MSN, fullscreen, 2026-12-05): the captions showed but could not be dragged. A video
+    // player watches for presses of its own -- play/pause, show the controls -- and one that
+    // registers a capture-phase listener on `document` runs before anything bound to the overlay,
+    // so a stopPropagation() there left the drag handlers never called. Window capture runs first.
+    const swallowed: string[] = [];
+    const swallow = (event: Event) => {
+      swallowed.push(event.type);
+      event.stopPropagation();
+    };
+    document.addEventListener('pointerdown', swallow, true);
+    document.addEventListener('pointermove', swallow, true);
+    try {
+      const feed = fakeFeed(['Drag me.']);
+      translator({ translate: echo('拖我'), settings: settings(), feeds: () => [{ video: video(), feed }] });
+      await flush();
+      feed.show('Drag me.');
+      const overlay = document.querySelector('[data-yilin="subtitle"]') as HTMLElement;
+      const press = (type: string, x: number, y: number) =>
+        overlay.dispatchEvent(Object.assign(new Event(type, { bubbles: true, cancelable: true }), { pointerId: 1, clientX: x, clientY: y }));
+      press('pointerdown', 200, 200);
+      press('pointermove', 230, 180);
+      // The player's listener really is in the path -- without that this test would pass either
+      // way. It sees only the move: our own handler takes the press away from it on purpose, so
+      // the player cannot also read the drag as a play/pause tap.
+      expect(swallowed).toEqual(['pointermove']);
+      expect(overlay.style.left).toBe(`${100 + 640 * (30 / 640)}px`);
+      expect(overlay.style.top).toBe(`${50 + 360 * (0.74 - 20 / 360)}px`);
+    } finally {
+      document.removeEventListener('pointerdown', swallow, true);
+      document.removeEventListener('pointermove', swallow, true);
+    }
+  });
+
   it('sizes and places the captions from the picture when the player goes fullscreen', async () => {
     // The regression this pins: players fullscreen a container and leave the <video> box at its
     // windowed size (Bloomberg's reads ~300px with the video filling the screen). Measuring that

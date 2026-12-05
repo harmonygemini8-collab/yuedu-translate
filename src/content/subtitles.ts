@@ -238,6 +238,8 @@ export class SubtitleTranslator {
   private styledRoots = new Set<ShadowRoot>();
   /** The fullscreen element the overlay's top-layer entry was opened against (see openTopLayer()). */
   private topLayerFor: Element | null = null;
+  /** Undoes the window-level drag listeners of every overlay (see makeDraggable()). */
+  private dragListeners: Array<() => void> = [];
   /** The caption file the player last downloaded, parsed; undefined until one is seen. */
   private captions: { videoId: string; cues: Cue[] } | undefined;
   private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -481,6 +483,7 @@ export class SubtitleTranslator {
     view?.removeEventListener('resize', this.follow);
     this.doc.removeEventListener('fullscreenchange', this.followSoon);
     this.doc.removeEventListener('webkitfullscreenchange', this.followSoon);
+    for (const undo of this.dragListeners.splice(0)) undo();
     for (const [video, attachment] of this.attached) {
       clearTimeout(attachment.settleTimer);
       video.removeEventListener('timeupdate', this.follow);
@@ -752,15 +755,25 @@ export class SubtitleTranslator {
    * own captions, logos and controls in different places, and no fixed spot suits every site.
    */
   private makeDraggable(video: HTMLVideoElement, overlay: HTMLElement): void {
-    overlay.addEventListener('pointerdown', (event) => {
+    // On `window`, in the capture phase, rather than on the overlay itself: a video player listens
+    // for presses of its own (play/pause, show the controls) and a fullscreen player that registers
+    // a capture-phase listener on `document` runs before anything bound to the overlay and can
+    // stopPropagation() the press away from it, so the captions could not be dragged in fullscreen.
+    // Window capture is the one place that always runs first. The path has to be the composed one:
+    // the overlay can be inside a player's shadow tree (see place()), and `event.target` is then
+    // retargeted to the shadow host.
+    const root: EventTarget = this.doc.defaultView ?? this.doc;
+    const mine = (event: Event) => event.composedPath?.().includes(overlay) ?? event.target === overlay;
+    const onDown = (event: Event) => {
       const pointer = event as PointerEvent;
+      if (!mine(event)) return;
       // Taking the press keeps it away from the player, which would treat it as play/pause.
       pointer.preventDefault();
       pointer.stopPropagation();
       this.drag = { pointerId: pointer.pointerId, startX: pointer.clientX, startY: pointer.clientY, fromX: this.offset.x, fromY: this.offset.y };
       overlay.setPointerCapture?.(pointer.pointerId);
-    });
-    overlay.addEventListener('pointermove', (event) => {
+    };
+    const onMove = (event: Event) => {
       const pointer = event as PointerEvent;
       if (this.drag?.pointerId !== pointer.pointerId) return;
       // Stored as a fraction of the picture so the spot survives going fullscreen (see place()),
@@ -772,16 +785,20 @@ export class SubtitleTranslator {
         y: clamp(this.drag.fromY + (pointer.clientY - this.drag.startY) / (pic?.height || 1)),
       };
       this.draw(video);
-    });
-    const end = (event: Event) => {
+    };
+    const onEnd = (event: Event) => {
       const pointer = event as PointerEvent;
       if (this.drag?.pointerId !== pointer.pointerId) return;
       this.drag = undefined;
       overlay.releasePointerCapture?.(pointer.pointerId);
       this.options.onOffsetChange?.(this.offset);
     };
-    overlay.addEventListener('pointerup', end);
-    overlay.addEventListener('pointercancel', end);
+    for (const [type, handler] of [['pointerdown', onDown], ['pointermove', onMove], ['pointerup', onEnd], ['pointercancel', onEnd]] as const) {
+      root.addEventListener(type, handler, true);
+      // These sit on `window`, not on the overlay, so removing the overlay no longer takes them
+      // with it: every translator cleans up its own in stop().
+      this.dragListeners.push(() => root.removeEventListener(type, handler, true));
+    }
   }
 
   /**
