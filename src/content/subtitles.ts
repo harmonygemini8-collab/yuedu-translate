@@ -282,9 +282,12 @@ export class SubtitleTranslator {
   private follow = () => {
     for (const video of this.attached.keys()) {
       const attachment = this.attached.get(video);
-      if (attachment?.overlay.parentElement) this.place(video, attachment.overlay);
+      // `isConnected`, not `parentElement`: in fullscreen the overlay's parent is a ShadowRoot (see
+      // place()), whose `parentElement` is null, and this quietly stopped following it around --
+      // no reposition on scroll, resize, timeupdate, or on the way back out of fullscreen.
+      if (attachment?.overlay.isConnected) this.place(video, attachment.overlay);
     }
-    if (this.externalVideo && this.externalOverlay?.parentElement) this.place(this.externalVideo, this.externalOverlay);
+    if (this.externalVideo && this.externalOverlay?.isConnected) this.place(this.externalVideo, this.externalOverlay);
   };
 
   /**
@@ -845,14 +848,21 @@ export class SubtitleTranslator {
       overlay.remove();
       return;
     }
-    // The top layer is drawn above the fullscreen element, so when the browser has it the overlay
-    // does not have to move into the player's subtree at all -- it stays in <body> and is put in the
-    // top layer as a manual popover. That is what finally beat MSN's player: every DOM-side fact
-    // about the overlay was already right in there (own shadow root, right box, z-index 2147483000)
-    // and the hardware-decoded <video> still painted over it, which no z-index or compositor-layer
-    // trick inside the same stacking context can fix. The top layer is not in that contest at all.
+    // Fullscreen needs BOTH of these, and neither one alone is enough:
+    //  - The top layer, for PAINTING. Inside the player's subtree every DOM-side fact about the
+    //    overlay was already right (own shadow root, right box, z-index 2147483000) and the
+    //    hardware-decoded <video> still painted over it, which no z-index or compositor-layer trick
+    //    within the same stacking context can fix. The top layer is drawn above the fullscreen
+    //    element and is not in that contest at all.
+    //  - Staying a descendant of the fullscreen element, for HIT TESTING. Confirmed live on MSN: an
+    //    open popover parked in <body> painted correctly over the fullscreen video and still got no
+    //    pointer events at all -- a press in the middle of its box hit the <video> underneath and
+    //    the player took it as play/pause. Chrome scopes hit testing to the fullscreen element's
+    //    subtree, so the captions could be seen but not dragged.
+    // A top-layer element's containing block is the viewport however deep its DOM parent sits, so
+    // it is still positioned in plain viewport coordinates (see `fixed` below).
     const top = !!full && typeof overlay.showPopover === 'function';
-    const host = top ? this.doc.body : (full ?? this.doc.body);
+    const host = full ?? this.doc.body;
     // MSN's fullscreen element is itself a shadow host (a custom element two levels up from the
     // video); it only paints its own shadow tree, so a plain light-DOM append() here is never drawn
     // -- contains() still reports it as a descendant, but its rendered size is 0x0. Draw inside that
@@ -873,7 +883,9 @@ export class SubtitleTranslator {
       overlay.remove();
       return;
     }
-    const fixed = host === this.doc.body;
+    // In the top layer the containing block is the viewport, not the fullscreen element it now
+    // hangs under, so the picture's own viewport coordinates are used unchanged.
+    const fixed = top || host === this.doc.body;
     const hostRect = fixed ? null : (host as Element).getBoundingClientRect?.();
     overlay.style.position = fixed ? 'fixed' : 'absolute';
     // The viewer's drag is a fraction of the picture, not a pixel count: a spot chosen over a

@@ -749,17 +749,24 @@ describe('subtitle translation (FR-19)', () => {
     const shell = document.createElement('div');
     shell.getBoundingClientRect = () => ({ ...RECT, left: 0, top: 0, width: 1920, height: 1080 }) as DOMRect;
     document.body.append(shell);
-    shell.attachShadow({ mode: 'open' }).append(v);
+    const shellRoot = shell.attachShadow({ mode: 'open' });
+    shellRoot.append(v);
 
     try {
       Object.defineProperty(document, 'fullscreenElement', { value: shell, configurable: true });
       document.dispatchEvent(new Event('fullscreenchange'));
-      // Not moved into the player at all -- the top layer makes that unnecessary.
-      expect(overlay.parentNode).toBe(document.body);
+      // Both halves, and neither alone is enough: the top layer gets it PAINTED above the video,
+      // and staying under the fullscreen element gets it HIT-TESTED (Chrome scopes hit testing to
+      // that subtree -- parked in <body> it painted fine and took no pointer events at all).
+      expect(overlay.parentNode).toBe(shellRoot);
       expect(overlay.getAttribute('popover')).toBe('manual');
       expect(popover.isOpen(overlay)).toBe(true);
-      // Still sized and placed off the 1920px picture, not the stale 640px <video> box (see RECT).
+      // A top-layer element's containing block is the viewport however deep its parent sits, so it
+      // keeps plain viewport coordinates instead of being offset against the fullscreen element.
       expect(overlay.style.position).toBe('fixed');
+      // The picture starts at the viewport origin, so an overlay offset against the fullscreen
+      // element's own box would be the same here -- `top` is what it must not be subtracting.
+      expect(overlay.style.top).toBe(`${1080 * 0.74}px`);
       expect(overlay.style.getPropertyValue('--yilin-cap')).toBe(`${15 + (1920 - 350) * 0.0131}px`);
 
       // Top-layer entries stack in the order they were opened, so an entry left over from an earlier
