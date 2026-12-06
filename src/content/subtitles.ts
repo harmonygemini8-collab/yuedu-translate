@@ -445,6 +445,7 @@ export class SubtitleTranslator {
     // A late answer for the video the viewer has already left.
     if (here && videoId && here !== videoId) return;
     const cues = parseTimedText(data.body, typeof data.kind === 'string' ? data.kind : '');
+    if (!IS_PUBLIC) console.info('[yuedu:captions] file', { videoId, cues: cues.length, kept: this.captionFiles.length, first: cues[0]?.text?.slice(0, 40) });
     if (cues.length === 0) return;
     // Every file is kept, not just the last one. A news page downloads one per video card (MSN's
     // front page fetched eleven at once), and a single slot meant the clip being watched was
@@ -518,7 +519,10 @@ export class SubtitleTranslator {
       const shown = clean(attachment.feed.active().join(' ')).toLowerCase();
       // Long enough to mean something: a player draws its captions a few words at a time, and a
       // short fragment would match almost any file.
-      if (shown.length >= 12) attachment.timedMatched = attachment.timedText?.includes(shown.slice(0, 24)) ?? false;
+      if (shown.length >= 12) {
+        attachment.timedMatched = attachment.timedText?.includes(shown.slice(0, 24)) ?? false;
+        if (!IS_PUBLIC) console.info('[yuedu:captions] match', { matched: attachment.timedMatched, index: this.captionIndex, files: this.captionFiles.length, shown: shown.slice(0, 24) });
+      }
     }
     // Only a line that contradicts the file rejects it. A player that has drawn nothing — its
     // captions off, or none of its own to draw — proves nothing either way, and there the file is
