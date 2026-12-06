@@ -398,66 +398,39 @@ describe('subtitle translation (FR-19)', () => {
     expect(translationShown()).toBe('译：second');
   });
 
-  it('puts both languages of a live caption up in the same frame when the engine takes a moment', async () => {
-    // The original used to go up the instant the sentence settled, so against a real engine (about
-    // a second on MSN) the two languages appeared one after the other and never read as a pair.
+  it('puts a live sentence up as it is spoken, with the seat for its translation already reserved', async () => {
+    // Holding the original back until the translation arrived made the two appear together, but it
+    // put BOTH languages a round trip behind the voice and ate the time a short sentence had on
+    // screen. The original goes up at once instead, and the row the translation will fill is
+    // already there, so nothing jumps or resizes when it lands a moment later.
     const feed = fakeFeed([], { live: true });
     const slow = async (segments: { id: string; text: string }[]) => {
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, 150));
       return segments.map((s) => ({ id: s.id, ok: true as const, text: `译：${s.text}` }));
     };
     translator({ translate: slow, settings: settings(), settleMs: 20, feeds: () => [{ video: video(), feed }] });
     await flush();
 
     feed.show('they never told us');
-    // Settled and in flight: nothing of this sentence is on screen yet, not even its original.
     await new Promise((r) => setTimeout(r, 60));
-    expect(overlayText()).toEqual([]);
+    // The original is up with the voice; the translation's row is there but blank (one nbsp), so
+    // the block is already its final height.
+    expect(overlayText()).toEqual([
+      { cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'they never told us' },
+      { cls: 'yilin-subtitle-line yilin-subtitle-translation yilin-subtitle-pending', text: ' ' },
+    ]);
 
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 150));
+    // Same two rows, the reserved one now filled: no row appeared or disappeared.
     expect(overlayText()).toEqual([
       { cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'they never told us' },
       { cls: 'yilin-subtitle-line yilin-subtitle-translation', text: '译：they never told us' },
     ]);
   });
 
-  it('learns how slow the engine is, so the pair does not break apart on every other sentence', async () => {
-    // A fixed wait is only right for one engine on one network: under the real round trip most
-    // sentences time out and show the original alone, which is why the pair looked synchronised
-    // sometimes and not others. The wait follows the slowest of the last few round trips.
-    const feed = fakeFeed([], { live: true });
-    const slow = async (segments: { id: string; text: string }[]) => {
-      await new Promise((r) => setTimeout(r, 700));
-      return segments.map((s) => ({ id: s.id, ok: true as const, text: `译：${s.text}` }));
-    };
-    const subs = translator({ translate: slow, settings: settings(), settleMs: 20, feeds: () => [{ video: video(), feed }] });
-    await flush();
-
-    // First sentence: nothing is known about the engine yet, so the default wait runs out and the
-    // original goes up on its own -- the translation follows when it arrives.
-    feed.show('first sentence');
-    await new Promise((r) => setTimeout(r, 600));
-    expect(overlayText()).toEqual([{ cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'first sentence' }]);
-    await new Promise((r) => setTimeout(r, 300));
-    expect(subs.inspect().grace).toBeGreaterThan(700);
-
-    // Second sentence: that round trip is now known, so this one is held until both are ready.
-    feed.show('second sentence');
-    await new Promise((r) => setTimeout(r, 600));
-    expect(overlayText()).toEqual([
-      { cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'first sentence' },
-      { cls: 'yilin-subtitle-line yilin-subtitle-translation', text: '译：first sentence' },
-    ]);
-    await new Promise((r) => setTimeout(r, 300));
-    expect(overlayText()).toEqual([
-      { cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'second sentence' },
-      { cls: 'yilin-subtitle-line yilin-subtitle-translation', text: '译：second sentence' },
-    ]);
-  });
-
-  it('gives up waiting and shows the original alone when the translation never arrives', async () => {
-    // The cap on that wait: a sentence from much earlier must not sit over the current audio just
-    // because one request hangs.
+  it('keeps the reserved row blank rather than empty when the translation never arrives', async () => {
+    // A failed or hanging request must not move the subtitles around either: the original stays
+    // where it was drawn, with the blank row still under it.
     const feed = fakeFeed([], { live: true });
     const never = () => new Promise<never>(() => {});
     translator({ translate: never, settings: settings(), settleMs: 20, feeds: () => [{ video: video(), feed }] });
@@ -465,10 +438,21 @@ describe('subtitle translation (FR-19)', () => {
 
     feed.show('they never told us');
     await new Promise((r) => setTimeout(r, 60));
-    expect(overlayText()).toEqual([]);
+    expect(overlayText()).toEqual([
+      { cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'they never told us' },
+      { cls: 'yilin-subtitle-line yilin-subtitle-translation yilin-subtitle-pending', text: ' ' },
+    ]);
+  });
 
-    await new Promise((r) => setTimeout(r, 600));
-    expect(overlayText()).toEqual([{ cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'they never told us' }]);
+  it('reserves nothing when only the translation is shown, so no blank bar hangs over the picture', async () => {
+    const feed = fakeFeed([], { live: true });
+    const never = () => new Promise<never>(() => {});
+    translator({ translate: never, settings: settings({ displayMode: 'translation' }), settleMs: 20, feeds: () => [{ video: video(), feed }] });
+    await flush();
+
+    feed.show('they never told us');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(document.querySelector('[data-yilin="subtitle"]')).toBeNull();
   });
 
   it('translates a line as it appears when the player reveals only the current one', async () => {

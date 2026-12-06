@@ -162,8 +162,6 @@ interface Attachment {
   waitingSince?: number;
   shownSource?: string;
   shown?: string;
-  /** The grace window a settled sentence waits in, so its two languages go up together (see settle()). */
-  pairTimer?: ReturnType<typeof setTimeout>;
 }
 
 export interface SubtitleOptions {
@@ -218,27 +216,12 @@ const SETTLE_MS = 300;
 const MAX_WAIT_MS = 800;
 
 /**
- * How long a settled sentence waits for its translation before the original goes up alone.
- * The original used to go up the moment the sentence settled, so on a live caption the two
- * languages appeared about a second apart and never read as one pair. Waiting a little closes
- * that gap -- a round trip to the engine usually comes back inside this window -- while the cap
- * keeps the old failure out: if the request is slow or fails, the original still appears on its
- * own rather than leaving a sentence from much earlier sitting over the current audio.
+ * The seat kept for a live sentence's translation while it is still being fetched: one
+ * non-breaking space, so the row is exactly as tall as a line of translation but shows nothing.
+ * Without it the original appears alone, then the whole block jumps up and resizes when the
+ * translation lands a round trip later, which is far more distracting than a blank line.
  */
-const PAIR_GRACE_MS = 500;
-
-/**
- * The bounds the wait is allowed to learn its way to, and how many recent round trips it learns
- * from. A fixed wait is only right for one engine on one network: set under the real round trip,
- * most sentences time out and show the original alone (the pair looks synchronised sometimes and
- * not others, depending on which side of the fixed number each request lands); set high enough for
- * the slowest engine, every sentence waits that long even when the answer is back in 80ms. So the
- * wait follows the slowest of the last few round trips, with a margin, inside these bounds.
- */
-const PAIR_GRACE_MIN_MS = 300;
-const PAIR_GRACE_MAX_MS = 1600;
-const PAIR_GRACE_MARGIN = 1.4;
-const PAIR_GRACE_SAMPLES = 6;
+const RESERVED_ROW = ' ';
 
 /** Smaller than this is a thumbnail preview or a hover autoplay, not something anyone is reading. */
 const MIN_VIDEO_WIDTH = 240;
@@ -265,8 +248,6 @@ export class SubtitleTranslator {
   private topLayerFor: Element | null = null;
   /** Undoes the window-level drag listeners of every overlay (see makeDraggable()). */
   private dragListeners: Array<() => void> = [];
-  /** How long the last few live-sentence translations took, which is what the pair wait follows. */
-  private pairWaits: number[] = [];
   /** The caption file the player last downloaded, parsed; undefined until one is seen. */
   private captions: { videoId: string; cues: Cue[] } | undefined;
   private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -516,7 +497,6 @@ export class SubtitleTranslator {
     for (const undo of this.dragListeners.splice(0)) undo();
     for (const [video, attachment] of this.attached) {
       clearTimeout(attachment.settleTimer);
-      clearTimeout(attachment.pairTimer);
       video.removeEventListener('timeupdate', this.follow);
       attachment.stopTimed?.();
       attachment.stop();
@@ -536,8 +516,6 @@ export class SubtitleTranslator {
     active: boolean;
     videos: number;
     lines: number;
-    /** The current pair wait, in milliseconds, as learned from the engine's recent round trips. */
-    grace: number;
     players: { width: number; source: 'track' | 'captions' | 'none'; attached: boolean }[];
   } {
     const players = allVideos(this.doc).map((video) => {
@@ -554,7 +532,7 @@ export class SubtitleTranslator {
         attached: this.attached.has(video),
       };
     });
-    return { active: this.active, videos: this.attached.size, lines: this.translations.size, grace: this.graceMs(), players };
+    return { active: this.active, videos: this.attached.size, lines: this.translations.size, players };
   }
 
   /**
@@ -704,7 +682,6 @@ export class SubtitleTranslator {
     if (lines.length === 0) {
       // The captions went away: the pair on screen belongs to a sentence that is over.
       clearTimeout(attachment.settleTimer);
-      clearTimeout(attachment.pairTimer);
       attachment.settled = attachment.shownSource = attachment.shown = undefined;
       overlay.remove();
       return;
@@ -712,12 +689,23 @@ export class SubtitleTranslator {
     overlay.replaceChildren();
     if (feed.live) {
       // Automatic captions are rewritten on every word, so a sentence is translated once it stops
-      // moving. The original is held back until its translation is ready and the two appear
-      // together, then stay put until the next sentence is ready — otherwise the original races
-      // ahead of the translation and the translation flashes once per word.
+      // moving, and the pair stays put until the next sentence settles -- otherwise the translation
+      // flashes once per word. The original goes up as soon as its sentence settles, never waiting
+      // for the translation: the original is the line being spoken right now, and holding it back
+      // puts BOTH languages behind the voice (which is what waiting for the pair did). The
+      // translation drops into a seat that is already reserved for it below, so nothing moves when
+      // it lands.
       if (attachment.shownSource !== undefined) {
-        if (this.settings.displayMode !== 'translation') overlay.append(this.row(attachment.shownSource, 'source'));
+        const both = this.settings.displayMode !== 'translation';
+        if (both) overlay.append(this.row(attachment.shownSource, 'source'));
         if (attachment.shown) overlay.append(this.row(attachment.shown, 'translation'));
+        else if (both) {
+          const seat = this.row(RESERVED_ROW, 'translation');
+          // Hidden rather than merely blank: the row still takes its space, but nothing of it shows
+          // -- not its colour, and not the background a theme may give a caption line.
+          seat.classList.add('yilin-subtitle-pending');
+          overlay.append(seat);
+        }
       }
       this.settle(video);
       if (!overlay.hasChildNodes()) {
@@ -752,53 +740,25 @@ export class SubtitleTranslator {
       const text = current.feed.active().join(' ');
       if (!text || text === current.settled) return;
       current.settled = text;
-      clearTimeout(current.pairTimer);
       const show = (at: Attachment) => {
-        clearTimeout(at.pairTimer);
         at.shownSource = text;
         at.shown = this.translations.get(text);
         this.draw(video);
       };
-      // Already translated (the same line came round again, or it was translated ahead): both
-      // languages go up in the same frame, with nothing to wait for.
-      if (this.translations.has(text)) {
-        show(current);
-        return;
-      }
-      // Otherwise the pair is held back while the translation is fetched, so the two languages
-      // appear together instead of the original racing ahead of it. The previous sentence stays up
-      // for that window rather than this one's original flashing up alone.
-      current.pairTimer = setTimeout(() => {
-        const late = this.attached.get(video);
-        if (late && late.settled === text) show(late);
-      }, this.graceMs());
-      const started = Date.now();
+      // The original goes up now, with the translation's seat reserved under it (see draw()). An
+      // earlier version held the pair back until the translation came in so the two would appear
+      // in the same frame: that made the appearance even, but it put the original a whole round
+      // trip behind the voice as well, and it ate so much of a short sentence's time on screen
+      // that the pair could flash past before it could be read. Nothing is gained by delaying a
+      // line that is already in hand.
+      show(current);
       void this.request([text]).then(() => {
-        this.learnWait(Date.now() - started);
         const after = this.attached.get(video);
         // A later sentence may have settled while this one was in flight; the newest one wins.
         if (!after || after.settled !== text) return;
         show(after);
       });
     }, wait);
-  }
-
-  /**
-   * How long to hold a settled sentence back so its two languages go up together: the slowest of
-   * the last few round trips plus a margin, inside the bounds. Taking the slowest rather than the
-   * average is deliberate -- one request landing past the wait is one sentence whose pair breaks
-   * apart, and that is exactly the unevenness this is here to stop.
-   */
-  private graceMs(): number {
-    const seen = this.pairWaits.length > 0 ? Math.max(...this.pairWaits) * PAIR_GRACE_MARGIN : PAIR_GRACE_MS;
-    return Math.round(Math.max(PAIR_GRACE_MIN_MS, Math.min(PAIR_GRACE_MAX_MS, seen)));
-  }
-
-  /** Records one round trip. Only the last few count, so the wait follows the network as it changes. */
-  private learnWait(ms: number): void {
-    if (!Number.isFinite(ms) || ms < 0) return;
-    this.pairWaits.push(ms);
-    if (this.pairWaits.length > PAIR_GRACE_SAMPLES) this.pairWaits.shift();
   }
 
   /**
@@ -1143,6 +1103,11 @@ function baseSubtitleCss(): string {
 .yilin-subtitle .yilin-subtitle-source {
   color: #fff !important;
   font-size: var(--yilin-cap-src, clamp(15px, 2.4cqw, 48px)) !important;
+}
+/* The seat kept for a translation still in flight: it holds the line's height so the block does not
+   jump when the text lands, and shows nothing at all in the meantime. */
+.yilin-subtitle .yilin-subtitle-pending {
+  visibility: hidden !important;
 }
 /* Development builds only: how far the live speech captions trail the audio. */
 .yilin-subtitle .yilin-subtitle-note {
