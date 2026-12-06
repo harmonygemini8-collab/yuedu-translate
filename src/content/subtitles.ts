@@ -817,6 +817,7 @@ export class SubtitleTranslator {
     this.firstRequestAt ??= started;
     console.info('[yuedu:subtitle]', {
       ms: Date.now() - started,
+      engine: this.settings.engine,
       since: Math.round((started - this.firstRequestAt) / 1000),
       chars: text.length,
       ok,
