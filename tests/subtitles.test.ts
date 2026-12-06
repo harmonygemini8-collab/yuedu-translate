@@ -398,40 +398,42 @@ describe('subtitle translation (FR-19)', () => {
     expect(translationShown()).toBe('译：second');
   });
 
-  it('keeps one live request in flight per player, so a long clip does not build a queue', async () => {
-    // A new sentence settles at least every MAX_WAIT_MS, so a request per sentence put dozens on
-    // the wire; with only a handful of connections per host, each new sentence queued behind stale
-    // ones and the lag grew the longer the video ran. Newest wins, everything older is dropped
-    // unasked -- it is off screen before its answer could arrive.
+  it('bounds how many live requests are on the wire, and sends only the newest once one frees up', async () => {
+    // Unbounded, a long clip piled stale requests on the wire and the newest queued behind them.
+    // Serialised to one, a sentence had to wait for the previous ANSWER before its own request even
+    // started, which is worse -- its translation landed two round trips after it was spoken. A small
+    // limit keeps the newest sentence starting at once while still bounding the queue.
     const feed = fakeFeed([], { live: true });
     const asked: string[] = [];
     const slow = async (segments: { id: string; text: string }[]) => {
       asked.push(segments.map((s) => s.text).join('|'));
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => setTimeout(r, 300));
       return segments.map((s) => ({ id: s.id, ok: true as const, text: `译：${s.text}` }));
     };
     translator({ translate: slow, settings: settings(), settleMs: 20, feeds: () => [{ video: video(), feed }] });
     await flush();
 
-    feed.show('one');
-    await new Promise((r) => setTimeout(r, 40));
-    expect(asked).toEqual(['one']);
+    // The first three settle in quick succession: each goes out at once, none waits on the others.
+    for (const line of ['one', 'two', 'three']) {
+      feed.show(line);
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    expect(asked).toEqual(['one', 'two', 'three']);
 
-    // Two more sentences settle while that request is out: neither is sent, and the older of the
-    // two is dropped rather than queued behind.
-    feed.show('two');
+    // The fourth and fifth find every slot taken, so they wait -- and the fourth is dropped rather
+    // than queued behind, since it is off screen before its answer could arrive.
+    feed.show('four');
     await new Promise((r) => setTimeout(r, 40));
-    feed.show('three');
+    feed.show('five');
     await new Promise((r) => setTimeout(r, 40));
-    expect(asked).toEqual(['one']);
+    expect(asked).toEqual(['one', 'two', 'three']);
 
-    // Once the first answer is back, only the newest sentence is asked about.
-    await new Promise((r) => setTimeout(r, 200));
-    expect(asked).toEqual(['one', 'three']);
     await new Promise((r) => setTimeout(r, 250));
+    expect(asked).toEqual(['one', 'two', 'three', 'five']);
+    await new Promise((r) => setTimeout(r, 350));
     expect(overlayText()).toEqual([
-      { cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'three' },
-      { cls: 'yilin-subtitle-line yilin-subtitle-translation', text: '译：three' },
+      { cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'five' },
+      { cls: 'yilin-subtitle-line yilin-subtitle-translation', text: '译：five' },
     ]);
   });
 

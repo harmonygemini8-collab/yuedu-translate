@@ -164,10 +164,10 @@ interface Attachment {
   shownSource?: string;
   shown?: string;
   /**
-   * Live captions only: the sentence whose translation is on the wire, and the newest one waiting
-   * for it to come back. At most one request per player is ever in flight (see translateLatest()).
+   * Live captions only: how many translations are on the wire, and the newest sentence waiting for
+   * a slot. At most MAX_LIVE_INFLIGHT at a time (see translateLatest()).
    */
-  inFlight?: string;
+  inFlight?: number;
   queued?: string;
 }
 
@@ -229,6 +229,19 @@ const MAX_WAIT_MS = 800;
  * translation lands a round trip later, which is far more distracting than a blank line.
  */
 const RESERVED_ROW = ' ';
+
+/**
+ * How many live-sentence translations one player may have on the wire at once.
+ *
+ * One was too few, and the reading that proved it is worth keeping: the engine round trip here is
+ * 0.6-1.5s, while a new sentence settles every MAX_WAIT_MS at the latest. With a single slot, a
+ * sentence had to wait for the previous answer BEFORE its own request could even start, so its
+ * translation could land two round trips after it was spoken -- worse than the unbounded version
+ * it replaced, which is exactly what was reported. Unbounded is wrong too (the browser opens only
+ * a handful of connections per host, so stale requests nobody needs crowd out the newest one).
+ * A small limit keeps both: the newest sentence starts immediately, and the queue cannot grow.
+ */
+const MAX_LIVE_INFLIGHT = 3;
 
 /** Smaller than this is a thumbnail preview or a hover autoplay, not something anyone is reading. */
 const MIN_VIDEO_WIDTH = 240;
@@ -779,17 +792,17 @@ export class SubtitleTranslator {
   private translateLatest(video: HTMLVideoElement, text: string): void {
     const attachment = this.attached.get(video);
     if (!attachment) return;
-    if (attachment.inFlight) {
+    if ((attachment.inFlight ?? 0) >= MAX_LIVE_INFLIGHT) {
       attachment.queued = text;
       return;
     }
-    attachment.inFlight = text;
+    attachment.inFlight = (attachment.inFlight ?? 0) + 1;
     const started = Date.now();
     void this.request([text]).finally(() => {
       const after = this.attached.get(video);
       this.logRoundTrip(text, started, !!this.translations.get(text), !!after?.queued);
       if (!after) return;
-      after.inFlight = undefined;
+      after.inFlight = Math.max(0, (after.inFlight ?? 1) - 1);
       // The newest sentence wins: an answer to one that has already been replaced on screen is
       // kept in the cache but changes nothing.
       if (after.settled === text) {
