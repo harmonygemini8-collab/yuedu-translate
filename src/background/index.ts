@@ -17,10 +17,8 @@ import {
   type SpeakResponse,
   type TranslateBatchRequest,
   type TranslateBatchResponse,
-  type Entitlements,
-  type EntitlementsResponse,
 } from '../shared/messages';
-import { API_BASE, effectiveEngine, engineLocksApply, entitlementsOf, fetchAccount, IS_PUBLIC, loadAuthToken, loadCustomKey } from '../shared/api';
+import { API_BASE, effectiveEngine, IS_PUBLIC, loadAuthToken, loadCustomKey } from '../shared/api';
 import { lookupWithCustom, translateWithCustom } from './custom-engine';
 import { ALL_SITES_ORIGINS, autoScriptMatches, isTargetLang, loadSettings, normalizeHost, saveSettings, siteOrigins, type EngineChoice } from '../shared/settings';
 import { createTranslator, resolveUiLang } from '../shared/i18n';
@@ -37,22 +35,6 @@ const MENU_ID = 'yilin-toggle';
 function isValidBatch(msg: unknown): msg is TranslateBatchRequest {
   const m = msg as Partial<TranslateBatchRequest> | null;
   return !!m && m.type === 'TRANSLATE_BATCH' && isTargetLang(m.targetLang) && isValidSegments(m.segments);
-}
-
-/**
- * Development builds only: how long ONE engine attempt took. `translateWithFallback` tries the next
- * free engine whenever an answer is missing or does not look translated, and each attempt is a whole
- * round trip -- so a single sentence can cost several. Without this, a slow translation cannot be
- * told apart from a fast one that was retried three times (see doc/12 §36.1).
- */
-async function timed<T>(engine: string, count: number, run: () => Promise<T>): Promise<T> {
-  if (IS_PUBLIC) return run();
-  const started = Date.now();
-  try {
-    return await run();
-  } finally {
-    console.info('[yuedu:engine]', { engine, segments: count, ms: Date.now() - started });
-  }
 }
 
 async function translate({ segments, targetLang }: TranslateBatchRequest): Promise<SegmentResult[]> {
@@ -73,15 +55,13 @@ async function translate({ segments, targetLang }: TranslateBatchRequest): Promi
     (missing) =>
       translateWithFallback(engine, missing, targetLang, settings.engineFallback && !own, {
         run: async (engine, batch, lang) =>
-          timed(engine, batch.length, async () =>
-            engine === 'google-free'
+          engine === 'google-free'
             ? translateWithGoogleFree(batch, lang)
             : engine === 'custom'
               ? translateWithCustom(batch, lang, { baseUrl: settings.customBaseUrl, model: settings.customModel, key: await loadCustomKey() })
               : isEngine(engine)
                 ? translateViaPlatform({ apiBase: API_BASE, token: await loadAuthToken(), engine, targetLang: lang, segments: batch })
                 : Promise.reject(new PlatformError('NOT_CONFIGURED')),
-          ),
         signedIn: async () => API_BASE !== '' && (await loadAuthToken()) !== '',
         errorCode: (err) => (err instanceof PlatformError ? err.code : 'PROVIDER_UNAVAILABLE'),
         onUsed: (id, used) => usedBy.set(id, used),
@@ -140,40 +120,6 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse: (r
 // prompt, so it always happens right here. Turning it on only can when "run on all sites" is
 // already granted — that already covers this host, so nothing new needs requesting — otherwise
 // this answers `{ ok: false }` and the content script falls back to OPEN_AUTO_SITE below.
-/**
- * What the reader may use, for the engine picker (doc/15 §4.8).
- *
- * Kept in `chrome.storage.session` rather than a variable: a service worker is torn down between
- * page loads, and asking `/v1/me` again on every one of them to draw a menu would be a request
- * per page for something that changes a few times a year. Signing in or out happens on another
- * surface and does not clear this, so the picker can be one TTL out of date -- which costs a
- * locked row that unlocks itself a minute later, never a wrong translation: the server decides
- * every actual request on its own.
- */
-const ENTITLEMENTS_KEY = 'entitlements';
-const ENTITLEMENTS_TTL_MS = 60_000;
-
-async function currentEntitlements(): Promise<Entitlements | undefined> {
-  if (!(await engineLocksApply())) return undefined;
-  const stored = (await chrome.storage.session.get(ENTITLEMENTS_KEY).catch(() => ({}))) as Record<string, unknown>;
-  const cached = stored[ENTITLEMENTS_KEY] as { at: number; value: Entitlements } | undefined;
-  if (cached && Date.now() - cached.at < ENTITLEMENTS_TTL_MS) return cached.value;
-  const result = await fetchAccount();
-  // Unknown is not "not entitled": a network blip must leave the picker unlocked (doc/15 §4.8).
-  if (!result.ok) return undefined;
-  const value: Entitlements = entitlementsOf(result.data);
-  await chrome.storage.session.set({ [ENTITLEMENTS_KEY]: { at: Date.now(), value } }).catch(() => {});
-  return value;
-}
-
-chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse: (r: EntitlementsResponse) => void) => {
-  if ((message as { type?: unknown } | null)?.type !== 'ENTITLEMENTS') return;
-  if (sender.id !== chrome.runtime.id || !sender.tab) return;
-  void currentEntitlements().then((entitlements) =>
-    sendResponse(entitlements ? { ok: true, entitlements } : { ok: false, error: 'NETWORK' }));
-  return true;
-});
-
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse: (r: SetAutoSiteResponse) => void) => {
   if ((message as { type?: unknown } | null)?.type !== 'SET_AUTO_SITE') return;
   if (sender.id !== chrome.runtime.id || !sender.tab) return;
