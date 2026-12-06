@@ -421,6 +421,40 @@ describe('subtitle translation (FR-19)', () => {
     ]);
   });
 
+  it('learns how slow the engine is, so the pair does not break apart on every other sentence', async () => {
+    // A fixed wait is only right for one engine on one network: under the real round trip most
+    // sentences time out and show the original alone, which is why the pair looked synchronised
+    // sometimes and not others. The wait follows the slowest of the last few round trips.
+    const feed = fakeFeed([], { live: true });
+    const slow = async (segments: { id: string; text: string }[]) => {
+      await new Promise((r) => setTimeout(r, 700));
+      return segments.map((s) => ({ id: s.id, ok: true as const, text: `译：${s.text}` }));
+    };
+    const subs = translator({ translate: slow, settings: settings(), settleMs: 20, feeds: () => [{ video: video(), feed }] });
+    await flush();
+
+    // First sentence: nothing is known about the engine yet, so the default wait runs out and the
+    // original goes up on its own -- the translation follows when it arrives.
+    feed.show('first sentence');
+    await new Promise((r) => setTimeout(r, 600));
+    expect(overlayText()).toEqual([{ cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'first sentence' }]);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(subs.inspect().grace).toBeGreaterThan(700);
+
+    // Second sentence: that round trip is now known, so this one is held until both are ready.
+    feed.show('second sentence');
+    await new Promise((r) => setTimeout(r, 600));
+    expect(overlayText()).toEqual([
+      { cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'first sentence' },
+      { cls: 'yilin-subtitle-line yilin-subtitle-translation', text: '译：first sentence' },
+    ]);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(overlayText()).toEqual([
+      { cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'second sentence' },
+      { cls: 'yilin-subtitle-line yilin-subtitle-translation', text: '译：second sentence' },
+    ]);
+  });
+
   it('gives up waiting and shows the original alone when the translation never arrives', async () => {
     // The cap on that wait: a sentence from much earlier must not sit over the current audio just
     // because one request hangs.

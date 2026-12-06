@@ -227,6 +227,19 @@ const MAX_WAIT_MS = 800;
  */
 const PAIR_GRACE_MS = 500;
 
+/**
+ * The bounds the wait is allowed to learn its way to, and how many recent round trips it learns
+ * from. A fixed wait is only right for one engine on one network: set under the real round trip,
+ * most sentences time out and show the original alone (the pair looks synchronised sometimes and
+ * not others, depending on which side of the fixed number each request lands); set high enough for
+ * the slowest engine, every sentence waits that long even when the answer is back in 80ms. So the
+ * wait follows the slowest of the last few round trips, with a margin, inside these bounds.
+ */
+const PAIR_GRACE_MIN_MS = 300;
+const PAIR_GRACE_MAX_MS = 1600;
+const PAIR_GRACE_MARGIN = 1.4;
+const PAIR_GRACE_SAMPLES = 6;
+
 /** Smaller than this is a thumbnail preview or a hover autoplay, not something anyone is reading. */
 const MIN_VIDEO_WIDTH = 240;
 /** How long a burst of unrelated document mutations is allowed to settle before the next rescan. */
@@ -252,6 +265,8 @@ export class SubtitleTranslator {
   private topLayerFor: Element | null = null;
   /** Undoes the window-level drag listeners of every overlay (see makeDraggable()). */
   private dragListeners: Array<() => void> = [];
+  /** How long the last few live-sentence translations took, which is what the pair wait follows. */
+  private pairWaits: number[] = [];
   /** The caption file the player last downloaded, parsed; undefined until one is seen. */
   private captions: { videoId: string; cues: Cue[] } | undefined;
   private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -521,6 +536,8 @@ export class SubtitleTranslator {
     active: boolean;
     videos: number;
     lines: number;
+    /** The current pair wait, in milliseconds, as learned from the engine's recent round trips. */
+    grace: number;
     players: { width: number; source: 'track' | 'captions' | 'none'; attached: boolean }[];
   } {
     const players = allVideos(this.doc).map((video) => {
@@ -537,7 +554,7 @@ export class SubtitleTranslator {
         attached: this.attached.has(video),
       };
     });
-    return { active: this.active, videos: this.attached.size, lines: this.translations.size, players };
+    return { active: this.active, videos: this.attached.size, lines: this.translations.size, grace: this.graceMs(), players };
   }
 
   /**
@@ -748,20 +765,40 @@ export class SubtitleTranslator {
         show(current);
         return;
       }
-      // Otherwise the pair is held back for PAIR_GRACE_MS while the translation is fetched, so the
-      // two languages appear together instead of the original racing a second ahead of it. The
-      // previous sentence stays up for that window rather than the original flashing up alone.
+      // Otherwise the pair is held back while the translation is fetched, so the two languages
+      // appear together instead of the original racing ahead of it. The previous sentence stays up
+      // for that window rather than this one's original flashing up alone.
       current.pairTimer = setTimeout(() => {
         const late = this.attached.get(video);
         if (late && late.settled === text) show(late);
-      }, PAIR_GRACE_MS);
+      }, this.graceMs());
+      const started = Date.now();
       void this.request([text]).then(() => {
+        this.learnWait(Date.now() - started);
         const after = this.attached.get(video);
         // A later sentence may have settled while this one was in flight; the newest one wins.
         if (!after || after.settled !== text) return;
         show(after);
       });
     }, wait);
+  }
+
+  /**
+   * How long to hold a settled sentence back so its two languages go up together: the slowest of
+   * the last few round trips plus a margin, inside the bounds. Taking the slowest rather than the
+   * average is deliberate -- one request landing past the wait is one sentence whose pair breaks
+   * apart, and that is exactly the unevenness this is here to stop.
+   */
+  private graceMs(): number {
+    const seen = this.pairWaits.length > 0 ? Math.max(...this.pairWaits) * PAIR_GRACE_MARGIN : PAIR_GRACE_MS;
+    return Math.round(Math.max(PAIR_GRACE_MIN_MS, Math.min(PAIR_GRACE_MAX_MS, seen)));
+  }
+
+  /** Records one round trip. Only the last few count, so the wait follows the network as it changes. */
+  private learnWait(ms: number): void {
+    if (!Number.isFinite(ms) || ms < 0) return;
+    this.pairWaits.push(ms);
+    if (this.pairWaits.length > PAIR_GRACE_SAMPLES) this.pairWaits.shift();
   }
 
   /**
