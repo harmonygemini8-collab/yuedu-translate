@@ -228,6 +228,41 @@ describe('subtitle translation (FR-19)', () => {
       expect(shown).not.toContain('First line');
     });
 
+    it('keeps every file the page downloads and uses the one about this clip', async () => {
+      // MSN's front page fetches one caption file per video card -- eleven at once. A single slot
+      // meant the clip being watched was overwritten by a card further down, leaving nothing to
+      // match against, and the captions fell back to mirroring the player: the lag this path
+      // exists to avoid (doc/12 §36.5).
+      const other = 'WEBVTT\n\n00:00:00.000 --> 00:00:09.000\nSomething from another card\n';
+      const ours = 'WEBVTT\n\n00:00:00.000 --> 00:00:03.000\nOn screen right now please\n\n00:00:04.000 --> 00:00:08.000\nAnd what comes after it\n';
+      const mine = fakeFeed(['On screen right now please']);
+      translator({ translate: echo('译：'), settings: settings(), pollMs: 10, feeds: () => [{ video: video(), feed: mine }] });
+      await flush();
+      send({ body: ours });
+      send({ body: other });
+      await flush();
+      mine.show('On screen right now please');
+      play(4.5);
+      await new Promise((r) => setTimeout(r, 40));
+      // The card that arrived afterwards does not displace the clip being watched.
+      expect(translationShown()).toBe('译：And what comes after it');
+    });
+
+    it('moves on to the next downloaded file when the first one is about another card', async () => {
+      const other = 'WEBVTT\n\n00:00:00.000 --> 00:00:09.000\nSomething from another card\n';
+      const ours = 'WEBVTT\n\n00:00:00.000 --> 00:00:03.000\nOn screen right now please\n\n00:00:04.000 --> 00:00:08.000\nAnd what comes after it\n';
+      const mine = fakeFeed(['On screen right now please']);
+      translator({ translate: echo('译：'), settings: settings(), pollMs: 10, feeds: () => [{ video: video(), feed: mine }] });
+      await flush();
+      send({ body: other });
+      send({ body: ours });
+      await flush();
+      mine.show('On screen right now please');
+      play(4.5);
+      await new Promise((r) => setTimeout(r, 60));
+      expect(translationShown()).toBe('译：And what comes after it');
+    });
+
     it('translates from where the viewer is, not from the start of the file', async () => {
       play(4.5);
       const feed = fakeFeed([], { live: true });

@@ -4,6 +4,21 @@
  * player downloads a caption file, it hands a copy of the response to the content script with
  * `postMessage`. Nothing is sent anywhere and no other request is looked at.
  */
+
+/**
+ * Which responses are worth reading as text. Not a promise that they ARE captions: the body is what
+ * decides (`^WEBVTT` below). The filter only has to be wide enough to catch the request and narrow
+ * enough not to read every response the page makes.
+ *
+ * A file extension is not enough. MSN's player asks for
+ * `/tenant/amp/entityid/AA1YWBy3?blobrefkey=closedcaptionen-us&$blob=1&vtt=true` -- a perfectly
+ * ordinary WebVTT file whose address has no `.vtt` in it at all, so the old extension test missed
+ * it and the whole file-based path (translate the clip up front, show each line exactly on time)
+ * was never reached on that site. Any address that says "caption" in some form now gets its body
+ * looked at.
+ */
+export const wanted = (url: string) => /timedtext|caption|subtitle|\bvtt\b|\.vtt|ttml|\.srt/i.test(url);
+
 (() => {
   const win = window as unknown as Record<string, unknown>;
   if (win.__yilinCaptionHook) return;
@@ -30,8 +45,6 @@
       // A malformed address is not ours to report.
     }
   };
-  const wanted = (url: string) => url.includes('/api/timedtext') || /\.(?:web)?vtt(?:[?#]|$)/i.test(url);
-
   const originalFetch = window.fetch;
   window.fetch = function (this: unknown, ...args: Parameters<typeof fetch>) {
     const promise = originalFetch.apply(this, args);

@@ -245,6 +245,9 @@ const RESERVED_ROW = ' ';
  */
 const MAX_LIVE_INFLIGHT = 3;
 
+/** A page with more video cards than this is keeping older caption files for nothing. */
+const MAX_CAPTION_FILES = 16;
+
 /** Smaller than this is a thumbnail preview or a hover autoplay, not something anyone is reading. */
 const MIN_VIDEO_WIDTH = 240;
 /** How long a burst of unrelated document mutations is allowed to settle before the next rescan. */
@@ -274,6 +277,10 @@ export class SubtitleTranslator {
   private firstRequestAt: number | undefined;
   /** The caption file the player last downloaded, parsed; undefined until one is seen. */
   private captions: { videoId: string; cues: Cue[] } | undefined;
+  /** Every caption file the page has downloaded, newest last: one per video card (see onCaptionMessage()). */
+  private captionFiles: { videoId: string; cues: Cue[] }[] = [];
+  /** Which of them is in use, or -1 before the first one arrives. */
+  private captionIndex = -1;
   private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
   private offset: { x: number; y: number };
   private drag: { pointerId: number; startX: number; startY: number; fromX: number; fromY: number } | undefined;
@@ -439,9 +446,24 @@ export class SubtitleTranslator {
     if (here && videoId && here !== videoId) return;
     const cues = parseTimedText(data.body, typeof data.kind === 'string' ? data.kind : '');
     if (cues.length === 0) return;
-    this.captions = { videoId, cues };
-    this.followCaptions();
+    // Every file is kept, not just the last one. A news page downloads one per video card (MSN's
+    // front page fetched eleven at once), and a single slot meant the clip being watched was
+    // overwritten by a card further down the page, after which there was nothing to match against
+    // and the captions fell back to mirroring the player -- the slow path this is here to avoid.
+    if (this.captionFiles.some((file) => file.cues.length === cues.length && file.cues[0]?.text === cues[0]?.text)) return;
+    this.captionFiles.push({ videoId, cues });
+    if (this.captionFiles.length > MAX_CAPTION_FILES) this.captionFiles.shift();
+    if (this.captionIndex < 0) this.useCaptionFile(0);
   };
+
+  /** Puts one of the downloaded files to work; which one is settled by matching (see feedOf()). */
+  private useCaptionFile(index: number): void {
+    const file = this.captionFiles[index];
+    if (!file) return;
+    this.captionIndex = index;
+    this.captions = file;
+    this.followCaptions();
+  }
 
   /** The page's main player: the largest one, since thumbnails and previews are never the ones read. */
   private mainVideo(): HTMLVideoElement | undefined {
@@ -501,7 +523,11 @@ export class SubtitleTranslator {
     // Only a line that contradicts the file rejects it. A player that has drawn nothing — its
     // captions off, or none of its own to draw — proves nothing either way, and there the file is
     // the only source there is: refusing it would mean showing no captions at all.
-    return attachment.timedMatched === false ? attachment.feed : timed;
+    if (attachment.timedMatched !== false) return timed;
+    // This file belongs to another video card on the page: try the next one that was downloaded.
+    // Mirroring the player meanwhile, as before, so something is always on screen.
+    if (this.captionIndex + 1 < this.captionFiles.length) this.useCaptionFile(this.captionIndex + 1);
+    return attachment.feed;
   }
 
   stop(): void {
