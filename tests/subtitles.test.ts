@@ -398,6 +398,45 @@ describe('subtitle translation (FR-19)', () => {
     expect(translationShown()).toBe('译：second');
   });
 
+  it('puts both languages of a live caption up in the same frame when the engine takes a moment', async () => {
+    // The original used to go up the instant the sentence settled, so against a real engine (about
+    // a second on MSN) the two languages appeared one after the other and never read as a pair.
+    const feed = fakeFeed([], { live: true });
+    const slow = async (segments: { id: string; text: string }[]) => {
+      await new Promise((r) => setTimeout(r, 120));
+      return segments.map((s) => ({ id: s.id, ok: true as const, text: `译：${s.text}` }));
+    };
+    translator({ translate: slow, settings: settings(), settleMs: 20, feeds: () => [{ video: video(), feed }] });
+    await flush();
+
+    feed.show('they never told us');
+    // Settled and in flight: nothing of this sentence is on screen yet, not even its original.
+    await new Promise((r) => setTimeout(r, 60));
+    expect(overlayText()).toEqual([]);
+
+    await new Promise((r) => setTimeout(r, 120));
+    expect(overlayText()).toEqual([
+      { cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'they never told us' },
+      { cls: 'yilin-subtitle-line yilin-subtitle-translation', text: '译：they never told us' },
+    ]);
+  });
+
+  it('gives up waiting and shows the original alone when the translation never arrives', async () => {
+    // The cap on that wait: a sentence from much earlier must not sit over the current audio just
+    // because one request hangs.
+    const feed = fakeFeed([], { live: true });
+    const never = () => new Promise<never>(() => {});
+    translator({ translate: never, settings: settings(), settleMs: 20, feeds: () => [{ video: video(), feed }] });
+    await flush();
+
+    feed.show('they never told us');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(overlayText()).toEqual([]);
+
+    await new Promise((r) => setTimeout(r, 600));
+    expect(overlayText()).toEqual([{ cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'they never told us' }]);
+  });
+
   it('translates a line as it appears when the player reveals only the current one', async () => {
     const feed = fakeFeed([]);
     const translate = vi.fn(echo('译：'));

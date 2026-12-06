@@ -162,6 +162,8 @@ interface Attachment {
   waitingSince?: number;
   shownSource?: string;
   shown?: string;
+  /** The grace window a settled sentence waits in, so its two languages go up together (see settle()). */
+  pairTimer?: ReturnType<typeof setTimeout>;
 }
 
 export interface SubtitleOptions {
@@ -214,6 +216,16 @@ const SETTLE_MS = 300;
  * behind the picture: whatever is showing is translated at least this often.
  */
 const MAX_WAIT_MS = 800;
+
+/**
+ * How long a settled sentence waits for its translation before the original goes up alone.
+ * The original used to go up the moment the sentence settled, so on a live caption the two
+ * languages appeared about a second apart and never read as one pair. Waiting a little closes
+ * that gap -- a round trip to the engine usually comes back inside this window -- while the cap
+ * keeps the old failure out: if the request is slow or fails, the original still appears on its
+ * own rather than leaving a sentence from much earlier sitting over the current audio.
+ */
+const PAIR_GRACE_MS = 500;
 
 /** Smaller than this is a thumbnail preview or a hover autoplay, not something anyone is reading. */
 const MIN_VIDEO_WIDTH = 240;
@@ -489,6 +501,7 @@ export class SubtitleTranslator {
     for (const undo of this.dragListeners.splice(0)) undo();
     for (const [video, attachment] of this.attached) {
       clearTimeout(attachment.settleTimer);
+      clearTimeout(attachment.pairTimer);
       video.removeEventListener('timeupdate', this.follow);
       attachment.stopTimed?.();
       attachment.stop();
@@ -674,6 +687,7 @@ export class SubtitleTranslator {
     if (lines.length === 0) {
       // The captions went away: the pair on screen belongs to a sentence that is over.
       clearTimeout(attachment.settleTimer);
+      clearTimeout(attachment.pairTimer);
       attachment.settled = attachment.shownSource = attachment.shown = undefined;
       overlay.remove();
       return;
@@ -721,21 +735,31 @@ export class SubtitleTranslator {
       const text = current.feed.active().join(' ');
       if (!text || text === current.settled) return;
       current.settled = text;
-      // Put this sentence's original up at once -- it is the one being spoken now. Waiting for the
-      // translation to come back before replacing anything is what left a sentence from much
-      // earlier sitting on screen whenever a request was slow or failed: the pair on display then
-      // had nothing to do with the audio. The caption has already held still for the settle delay
-      // here, so this does not bring back the per-word flicker that the holding was there to stop.
-      current.shownSource = text;
-      current.shown = this.translations.get(text);
-      this.draw(video);
+      clearTimeout(current.pairTimer);
+      const show = (at: Attachment) => {
+        clearTimeout(at.pairTimer);
+        at.shownSource = text;
+        at.shown = this.translations.get(text);
+        this.draw(video);
+      };
+      // Already translated (the same line came round again, or it was translated ahead): both
+      // languages go up in the same frame, with nothing to wait for.
+      if (this.translations.has(text)) {
+        show(current);
+        return;
+      }
+      // Otherwise the pair is held back for PAIR_GRACE_MS while the translation is fetched, so the
+      // two languages appear together instead of the original racing a second ahead of it. The
+      // previous sentence stays up for that window rather than the original flashing up alone.
+      current.pairTimer = setTimeout(() => {
+        const late = this.attached.get(video);
+        if (late && late.settled === text) show(late);
+      }, PAIR_GRACE_MS);
       void this.request([text]).then(() => {
         const after = this.attached.get(video);
         // A later sentence may have settled while this one was in flight; the newest one wins.
         if (!after || after.settled !== text) return;
-        after.shownSource = text;
-        after.shown = this.translations.get(text);
-        this.draw(video);
+        show(after);
       });
     }, wait);
   }
