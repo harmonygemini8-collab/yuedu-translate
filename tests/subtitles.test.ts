@@ -398,6 +398,43 @@ describe('subtitle translation (FR-19)', () => {
     expect(translationShown()).toBe('译：second');
   });
 
+  it('keeps one live request in flight per player, so a long clip does not build a queue', async () => {
+    // A new sentence settles at least every MAX_WAIT_MS, so a request per sentence put dozens on
+    // the wire; with only a handful of connections per host, each new sentence queued behind stale
+    // ones and the lag grew the longer the video ran. Newest wins, everything older is dropped
+    // unasked -- it is off screen before its answer could arrive.
+    const feed = fakeFeed([], { live: true });
+    const asked: string[] = [];
+    const slow = async (segments: { id: string; text: string }[]) => {
+      asked.push(segments.map((s) => s.text).join('|'));
+      await new Promise((r) => setTimeout(r, 200));
+      return segments.map((s) => ({ id: s.id, ok: true as const, text: `译：${s.text}` }));
+    };
+    translator({ translate: slow, settings: settings(), settleMs: 20, feeds: () => [{ video: video(), feed }] });
+    await flush();
+
+    feed.show('one');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(asked).toEqual(['one']);
+
+    // Two more sentences settle while that request is out: neither is sent, and the older of the
+    // two is dropped rather than queued behind.
+    feed.show('two');
+    await new Promise((r) => setTimeout(r, 40));
+    feed.show('three');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(asked).toEqual(['one']);
+
+    // Once the first answer is back, only the newest sentence is asked about.
+    await new Promise((r) => setTimeout(r, 200));
+    expect(asked).toEqual(['one', 'three']);
+    await new Promise((r) => setTimeout(r, 250));
+    expect(overlayText()).toEqual([
+      { cls: 'yilin-subtitle-line yilin-subtitle-source', text: 'three' },
+      { cls: 'yilin-subtitle-line yilin-subtitle-translation', text: '译：three' },
+    ]);
+  });
+
   it('puts a live sentence up as it is spoken, with the seat for its translation already reserved', async () => {
     // Holding the original back until the translation arrived made the two appear together, but it
     // put BOTH languages a round trip behind the voice and ate the time a short sentence had on

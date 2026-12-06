@@ -162,6 +162,12 @@ interface Attachment {
   waitingSince?: number;
   shownSource?: string;
   shown?: string;
+  /**
+   * Live captions only: the sentence whose translation is on the wire, and the newest one waiting
+   * for it to come back. At most one request per player is ever in flight (see translateLatest()).
+   */
+  inFlight?: string;
+  queued?: string;
 }
 
 export interface SubtitleOptions {
@@ -752,13 +758,44 @@ export class SubtitleTranslator {
       // that the pair could flash past before it could be read. Nothing is gained by delaying a
       // line that is already in hand.
       show(current);
-      void this.request([text]).then(() => {
-        const after = this.attached.get(video);
-        // A later sentence may have settled while this one was in flight; the newest one wins.
-        if (!after || after.settled !== text) return;
-        show(after);
-      });
+      this.translateLatest(video, text);
     }, wait);
+  }
+
+  /**
+   * Translates live sentences one at a time per player, newest first. A long clip settles a new
+   * sentence every MAX_WAIT_MS at the latest, so firing a request per sentence put dozens of them
+   * on the wire: the browser only opens a handful of connections to one host, so each new sentence
+   * queued behind every stale one still in flight, and the lateness grew the longer the video ran
+   * (synchronised for the first minute or two, a visible lag by the third -- exactly what was
+   * reported). Keeping one request in flight per player bounds that queue at one, so a sentence is
+   * never waiting on answers nobody needs any more: the sentence that settled while a request was
+   * out replaces whatever was waiting, and anything older than that is dropped unasked, since it is
+   * already off screen by the time its answer could arrive.
+   */
+  private translateLatest(video: HTMLVideoElement, text: string): void {
+    const attachment = this.attached.get(video);
+    if (!attachment) return;
+    if (attachment.inFlight) {
+      attachment.queued = text;
+      return;
+    }
+    attachment.inFlight = text;
+    void this.request([text]).finally(() => {
+      const after = this.attached.get(video);
+      if (!after) return;
+      after.inFlight = undefined;
+      // The newest sentence wins: an answer to one that has already been replaced on screen is
+      // kept in the cache but changes nothing.
+      if (after.settled === text) {
+        after.shownSource = text;
+        after.shown = this.translations.get(text);
+        this.draw(video);
+      }
+      const next = after.queued;
+      after.queued = undefined;
+      if (next && next === after.settled && !this.translations.has(next)) this.translateLatest(video, next);
+    });
   }
 
   /**
