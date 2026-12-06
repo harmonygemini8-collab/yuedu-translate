@@ -1,3 +1,4 @@
+import { IS_PUBLIC } from '../shared/api';
 import { MAX_BATCH_CHARS, MAX_BATCH_SEGMENTS, MAX_SEGMENT_CHARS } from '../shared/messages';
 import type { Settings } from '../shared/settings';
 import type { Translate } from './controller';
@@ -254,6 +255,8 @@ export class SubtitleTranslator {
   private topLayerFor: Element | null = null;
   /** Undoes the window-level drag listeners of every overlay (see makeDraggable()). */
   private dragListeners: Array<() => void> = [];
+  /** When the first live sentence was sent, so the development log can show lag against clip time. */
+  private firstRequestAt: number | undefined;
   /** The caption file the player last downloaded, parsed; undefined until one is seen. */
   private captions: { videoId: string; cues: Cue[] } | undefined;
   private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -781,8 +784,10 @@ export class SubtitleTranslator {
       return;
     }
     attachment.inFlight = text;
+    const started = Date.now();
     void this.request([text]).finally(() => {
       const after = this.attached.get(video);
+      this.logRoundTrip(text, started, !!this.translations.get(text), !!after?.queued);
       if (!after) return;
       after.inFlight = undefined;
       // The newest sentence wins: an answer to one that has already been replaced on screen is
@@ -795,6 +800,28 @@ export class SubtitleTranslator {
       const next = after.queued;
       after.queued = undefined;
       if (next && next === after.settled && !this.translations.has(next)) this.translateLatest(video, next);
+    });
+  }
+
+  /**
+   * Development builds only: one line per live sentence, so the lag can be measured instead of
+   * guessed at. Three rounds of timing changes were argued from symptoms alone and two of them were
+   * wrong, which is what this is here to stop happening again. `ms` is the round trip the viewer
+   * actually waits for the translation; `since` is how long the clip has been translating, so a lag
+   * that grows with time is visible in the numbers rather than inferred; `backlog` says a newer
+   * sentence was already waiting when this answer came back (the queue this was meant to bound);
+   * `ok` says whether a translation came back at all, separating a slow engine from a failing one.
+   */
+  private logRoundTrip(text: string, started: number, ok: boolean, backlog: boolean): void {
+    if (IS_PUBLIC) return;
+    this.firstRequestAt ??= started;
+    console.info('[yuedu:subtitle]', {
+      ms: Date.now() - started,
+      since: Math.round((started - this.firstRequestAt) / 1000),
+      chars: text.length,
+      ok,
+      backlog,
+      cached: this.translations.size,
     });
   }
 
