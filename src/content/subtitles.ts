@@ -163,6 +163,8 @@ interface Attachment {
   waitingSince?: number;
   shownSource?: string;
   shown?: string;
+  /** The caption text last seen, to tell a line growing word by word from a whole new cue (see settle()). */
+  lastSeen?: string;
   /**
    * Live captions only: how many translations are on the wire, and the newest sentence waiting for
    * a slot. At most MAX_LIVE_INFLIGHT at a time (see translateLatest()).
@@ -753,8 +755,17 @@ export class SubtitleTranslator {
     if (!attachment) return;
     clearTimeout(attachment.settleTimer);
     const now = Date.now();
+    // Not every "live" player writes its captions word by word. Some replace the whole line at each
+    // cue, and for those the line is final the moment it appears: waiting for it to stop growing
+    // costs up to MAX_WAIT_MS of pure lag for nothing, on top of the engine's own round trip. The
+    // two are told apart by the text itself -- growth extends what was there, a new cue replaces it.
+    const seen = attachment.feed.active().join(' ');
+    const grew = !!attachment.lastSeen && seen.startsWith(attachment.lastSeen) && seen !== attachment.lastSeen;
+    attachment.lastSeen = seen;
+    if (!grew) attachment.waitingSince = undefined;
     attachment.waitingSince ??= now;
-    const wait = Math.max(0, Math.min(this.options.settleMs ?? SETTLE_MS, attachment.waitingSince + MAX_WAIT_MS - now));
+    const settleMs = grew ? (this.options.settleMs ?? SETTLE_MS) : 0;
+    const wait = Math.max(0, Math.min(settleMs, attachment.waitingSince + MAX_WAIT_MS - now));
     attachment.settleTimer = setTimeout(() => {
       const current = this.attached.get(video);
       if (!current) return;

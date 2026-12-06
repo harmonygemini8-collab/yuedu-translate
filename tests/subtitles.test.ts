@@ -398,6 +398,32 @@ describe('subtitle translation (FR-19)', () => {
     expect(translationShown()).toBe('译：second');
   });
 
+  it('does not wait for a player that writes a whole cue at a time', async () => {
+    // Waiting for the line to stop growing is only right for captions written word by word. A
+    // player that replaces the whole line at each cue hands over a finished sentence, and waiting
+    // on it adds up to MAX_WAIT_MS of lag before the engine's own round trip even starts.
+    const feed = fakeFeed([], { live: true });
+    const translate = vi.fn(echo('译：'));
+    translator({ translate, settings: settings(), settleMs: 500, feeds: () => [{ video: video(), feed }] });
+    await flush();
+
+    feed.show('a whole sentence at once');
+    await flush();
+    expect(translate).toHaveBeenCalledTimes(1);
+    expect(translationShown()).toBe('译：a whole sentence at once');
+
+    // The next cue replaces it, again without waiting.
+    feed.show('and the next one');
+    await flush();
+    expect(translationShown()).toBe('译：and the next one');
+
+    // But a line that GROWS is still left to settle: this is the word-by-word case, where
+    // translating each revision would spend the quota on fragments and flash once per word.
+    feed.show('and the next one plus');
+    await flush();
+    expect(translate).toHaveBeenCalledTimes(2);
+  });
+
   it('bounds how many live requests are on the wire, and sends only the newest once one frees up', async () => {
     // Unbounded, a long clip piled stale requests on the wire and the newest queued behind them.
     // Serialised to one, a sentence had to wait for the previous ANSWER before its own request even
